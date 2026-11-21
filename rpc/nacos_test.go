@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -148,9 +149,51 @@ func TestClientResolvesTheAddressesFromTheRegistry(t *testing.T) {
 type fakeRegistry struct {
 	// ch 是实例列表的更新通道。
 	ch chan []Instance
+	// mu 保护下面的状态。服务端在后台 goroutine 里登记，测试在另一个
+	// goroutine 里读取，因此需要加锁，否则 -race 会报竞态。
+	mu sync.Mutex
+	// registered 是已登记的实例。
+	registered []Instance
+	// deregistered 是已注销的实例。
+	deregistered []Instance
+	// registerErr 是登记时返回的错误。
+	registerErr error
 }
 
 // Discover 返回实例列表的更新通道。
 func (r *fakeRegistry) Discover(ctx context.Context, service string) (<-chan []Instance, error) {
 	return r.ch, nil
+}
+
+// Register 记录一次登记。
+func (r *fakeRegistry) Register(ctx context.Context, service string, instance Instance) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.registerErr != nil {
+		return r.registerErr
+	}
+	r.registered = append(r.registered, instance)
+	return nil
+}
+
+// Deregister 记录一次注销。
+func (r *fakeRegistry) Deregister(ctx context.Context, service string, instance Instance) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deregistered = append(r.deregistered, instance)
+	return nil
+}
+
+// registeredInstances 返回已登记的实例。
+func (r *fakeRegistry) registeredInstances() []Instance {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]Instance(nil), r.registered...)
+}
+
+// deregisteredInstances 返回已注销的实例。
+func (r *fakeRegistry) deregisteredInstances() []Instance {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]Instance(nil), r.deregistered...)
 }

@@ -26,12 +26,16 @@ type Instance struct {
 	Metadata map[string]string
 }
 
-// Registry 把服务名解析为服务提供者实例列表。
+// Registry 把服务名解析为服务提供者实例列表，并登记本进程提供的实例。
 //
 // See resolver.go for the implementation.
 type Registry interface {
 	// Discover 订阅指定服务的实例列表，返回实例更新的通道。通道关闭表示订阅结束。
 	Discover(ctx context.Context, service string) (<-chan []Instance, error)
+	// Register 登记一个服务提供者实例，并维持该实例在注册中心里的存活状态。
+	Register(ctx context.Context, service string, instance Instance) error
+	// Deregister 注销一个服务提供者实例。
+	Deregister(ctx context.Context, service string, instance Instance) error
 }
 
 // WithRegistry 让客户端通过给定的注册中心发现服务提供者。

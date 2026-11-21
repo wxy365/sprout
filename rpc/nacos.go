@@ -83,6 +83,16 @@ func (r *nacosRegistry) Discover(ctx context.Context, service string) (<-chan []
 	return ch, nil
 }
 
+// Register 登记一个服务提供者实例。Task 2 会替换成真正的实现。
+func (r *nacosRegistry) Register(ctx context.Context, service string, instance Instance) error {
+	return errs.New("The Nacos registry does not support the registration yet")
+}
+
+// Deregister 注销一个服务提供者实例。Task 2 会替换成真正的实现。
+func (r *nacosRegistry) Deregister(ctx context.Context, service string, instance Instance) error {
+	return errs.New("The Nacos registry does not support the deregistration yet")
+}
+
 // poll 轮询实例列表。
 func (r *nacosRegistry) poll(ctx context.Context, service string, ch chan<- []Instance) {
 	defer close(ch)
