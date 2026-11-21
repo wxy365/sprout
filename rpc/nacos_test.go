@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/wxy365/basal/errs"
 )
 
 // TestNacosRegistryDiscoversTheInstances 用一个模拟的 Nacos 服务验证实例发现。
@@ -290,13 +293,17 @@ func TestNacosRegistryDeregistersTheInstance(t *testing.T) {
 
 // TestNacosRegistryKeepsTheInstanceAlive 验证登记后会自动发送心跳。
 func TestNacosRegistryKeepsTheInstanceAlive(t *testing.T) {
-	beats := make(chan string, 4)
+	beats := make(chan string, 8)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/nacos/v1/ns/instance/beat", func(w http.ResponseWriter, r *http.Request) {
-		beats <- r.URL.Query().Get("serviceName")
+		// 非阻塞发送，避免测试消费不及时时 handler 阻塞，导致 srv.Close() 一直等待。
+		select {
+		case beats <- r.URL.Query().Get("serviceName"):
+		default:
+		}
 		w.Write([]byte("ok"))
 	})
 	srv := httptest.NewServer(mux)
@@ -324,4 +331,192 @@ func TestNacosRegistryKeepsTheInstanceAlive(t *testing.T) {
 		t.Fatalf("no heart beat received")
 	}
 	reg.Deregister(ctx, "demo.Greeter", inst)
+}
+
+// TestNacosRegistryTellsTheInstancesApart 验证同一服务名的多个实例互不干扰。
+func TestNacosRegistryTellsTheInstancesApart(t *testing.T) {
+	rec := &instanceRecorder{deleted: map[string]int{}, beats: map[string]int{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			q := r.URL.Query()
+			rec.addDeleted(q.Get("ip") + ":" + q.Get("port"))
+		}
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/nacos/v1/ns/instance/beat", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		rec.addBeat(q.Get("ip") + ":" + q.Get("port"))
+		w.Write([]byte("ok"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	reg, err := newNacosRegistry(NacosConfig{
+		Servers:           []string{srv.URL},
+		HeartbeatInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("newNacosRegistry: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first := Instance{Addr: "10.0.0.9:9090"}
+	second := Instance{Addr: "10.0.0.10:9091"}
+	if err := reg.Register(ctx, "demo.Greeter", first); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := reg.Register(ctx, "demo.Greeter", second); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if !rec.waitBeats([]string{first.Addr, second.Addr}, 5*time.Second) {
+		t.Fatalf("the instances did not send the heart beat")
+	}
+
+	// 注销第一个实例，第二个实例不受影响。
+	if err := reg.Deregister(ctx, "demo.Greeter", first); err != nil {
+		t.Fatalf("Deregister: %v", err)
+	}
+	if got := rec.deletedCount(first.Addr); got != 1 {
+		t.Errorf("the deleted count of [%s] = %d, want 1", first.Addr, got)
+	}
+	if got := rec.deletedCount(second.Addr); got != 0 {
+		t.Errorf("the deleted count of [%s] = %d, want 0", second.Addr, got)
+	}
+
+	// 留出在途心跳的时间再取基线，然后确认注销的实例不再心跳，另一个实例继续心跳。
+	time.Sleep(200 * time.Millisecond)
+	base := rec.beatCount(first.Addr)
+	baseSecond := rec.beatCount(second.Addr)
+	time.Sleep(500 * time.Millisecond)
+	if got := rec.beatCount(first.Addr); got != base {
+		t.Errorf("the deregistered instance still beats: %d -> %d", base, got)
+	}
+	if got := rec.beatCount(second.Addr); got <= baseSecond {
+		t.Errorf("the remaining instance stopped beating: %d -> %d", baseSecond, got)
+	}
+
+	// 停掉剩下实例的心跳，避免关闭测试服务器时产生噪音日志。
+	reg.Deregister(ctx, "demo.Greeter", second)
+	time.Sleep(100 * time.Millisecond)
+}
+
+// TestNacosRegistrySendsTheMetadata 验证登记请求带上了实例元数据，且格式能被 Nacos 接受。
+func TestNacosRegistrySendsTheMetadata(t *testing.T) {
+	var gotMetadata string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
+		gotMetadata = r.URL.Query().Get("metadata")
+		w.Write([]byte("ok"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	reg, err := newNacosRegistry(NacosConfig{Servers: []string{srv.URL}})
+	if err != nil {
+		t.Fatalf("newNacosRegistry: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	meta := map[string]string{"server": "grpc", "service": "demo.Greeter"}
+	if err := reg.Register(ctx, "demo.Greeter", Instance{Addr: "10.0.0.9:9090", Metadata: meta}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	defer reg.Deregister(ctx, "demo.Greeter", Instance{Addr: "10.0.0.9:9090"})
+
+	if gotMetadata == "" {
+		t.Fatalf("the metadata is not sent")
+	}
+	// 用 Nacos 服务端的解析规则校验发出去的格式。
+	got, err := parseNacosMetadata(gotMetadata)
+	if err != nil {
+		t.Fatalf("the metadata is not acceptable by Nacos: %v", err)
+	}
+	if len(got) != len(meta) {
+		t.Fatalf("the metadata = %v, want %v", got, meta)
+	}
+	for k, v := range meta {
+		if got[k] != v {
+			t.Errorf("the metadata [%s] = %q, want %q", k, got[k], v)
+		}
+	}
+}
+
+// instanceRecorder 记录 Nacos 收到的注销与心跳请求。
+type instanceRecorder struct {
+	// mu 保护下面的计数。
+	mu sync.Mutex
+	// deleted 是被注销的实例，键为 "ip:port"。
+	deleted map[string]int
+	// beats 是各实例的心跳次数，键为 "ip:port"。
+	beats map[string]int
+}
+
+// deletedCount 返回实例被注销的次数。
+func (r *instanceRecorder) deletedCount(addr string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.deleted[addr]
+}
+
+// addDeleted 记录一次注销。
+func (r *instanceRecorder) addDeleted(addr string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deleted[addr]++
+}
+
+// addBeat 记录一次心跳。
+func (r *instanceRecorder) addBeat(addr string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.beats[addr]++
+}
+
+// beatCount 返回实例的心跳次数。
+func (r *instanceRecorder) beatCount(addr string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.beats[addr]
+}
+
+// waitBeats 等待给定的实例都至少发过一次心跳。
+func (r *instanceRecorder) waitBeats(addrs []string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		beated := true
+		for _, addr := range addrs {
+			if r.beatCount(addr) == 0 {
+				beated = false
+				break
+			}
+		}
+		if beated {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+// parseNacosMetadata 复刻 Nacos 服务端 UtilsAndCommons.parseMetadata 的解析规则：
+// 先按 JSON 对象解析，解析不了再回退到逗号分隔的 key=value。
+// 两种格式都认不出来的，按 Nacos 的行为报错。
+func parseNacosMetadata(metadata string) (map[string]string, error) {
+	if metadata == "" {
+		return map[string]string{}, nil
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(metadata), &parsed); err == nil && parsed != nil {
+		return parsed, nil
+	}
+	parsed = map[string]string{}
+	for _, pair := range strings.Split(metadata, ",") {
+		kv := strings.Split(pair, "=")
+		if len(kv) != 2 {
+			return nil, errs.New("the metadata format is incorrect: [{0}]", metadata)
+		}
+		parsed[kv[0]] = kv[1]
+	}
+	return parsed, nil
 }

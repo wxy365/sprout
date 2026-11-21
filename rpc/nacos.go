@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -63,7 +64,7 @@ type nacosRegistry struct {
 	tokenExpiry time.Time
 	// mu 保护下面的状态。
 	mu sync.Mutex
-	// registered 是已登记的实例，键为 "服务名"。
+	// registered 是已登记的实例，键为 "服务名@地址"。
 	registered map[string]*registeredInstance
 }
 
@@ -123,6 +124,15 @@ func (r *nacosRegistry) Register(ctx context.Context, service string, instance I
 	if r.cfg.Namespace != "" {
 		q.Set("namespaceId", r.cfg.Namespace)
 	}
+	// 实例的元数据以 JSON 传给注册中心，便于在注册中心控制台上辨认实例的归属。
+	// Nacos 的服务端先按 JSON 对象解析元数据，解析不了才回退到 key=value 的形式。
+	if len(instance.Metadata) > 0 {
+		raw, err := json.Marshal(instance.Metadata)
+		if err != nil {
+			return errs.Wrap(err, "Cannot serialize the metadata of the instance [{0}] of the service [{1}]", instance.Addr, service)
+		}
+		q.Set("metadata", string(raw))
+	}
 	if token, err := r.accessToken(ctx); err != nil {
 		return err
 	} else if token != "" {
@@ -130,7 +140,7 @@ func (r *nacosRegistry) Register(ctx context.Context, service string, instance I
 	}
 	body, err := r.request(ctx, http.MethodPost, "/nacos/v1/ns/instance", q)
 	if err != nil {
-		return err
+		return errs.Wrap(err, "Cannot register the instance [{0}] of the service [{1}] to Nacos", instance.Addr, service)
 	}
 	if string(body) != "ok" {
 		return errs.New("The Nacos registry refused to register the instance [{0}] of the service [{1}]", instance.Addr, service)
@@ -138,8 +148,13 @@ func (r *nacosRegistry) Register(ctx context.Context, service string, instance I
 
 	// 登记成功后维持心跳，让注册中心在进程意外退出后自动摘除该实例。
 	beatCtx, cancel := context.WithCancel(context.Background())
+	key := registrationKey(service, instance.Addr)
 	r.mu.Lock()
-	r.registered[service] = &registeredInstance{service: service, instance: instance, cancel: cancel}
+	if old, ok := r.registered[key]; ok {
+		// 同一个实例重复登记时，先停掉上一个心跳，否则它的 goroutine 会一直跑到进程退出。
+		old.cancel()
+	}
+	r.registered[key] = &registeredInstance{service: service, instance: instance, cancel: cancel}
 	r.mu.Unlock()
 	go r.heartbeat(beatCtx, service, instance)
 	return nil
@@ -147,10 +162,11 @@ func (r *nacosRegistry) Register(ctx context.Context, service string, instance I
 
 // Deregister 注销一个服务提供者实例，并停止维持该实例存活的心跳。
 func (r *nacosRegistry) Deregister(ctx context.Context, service string, instance Instance) error {
+	key := registrationKey(service, instance.Addr)
 	r.mu.Lock()
-	if entry, ok := r.registered[service]; ok {
+	if entry, ok := r.registered[key]; ok {
 		entry.cancel()
-		delete(r.registered, service)
+		delete(r.registered, key)
 	}
 	r.mu.Unlock()
 
@@ -172,8 +188,10 @@ func (r *nacosRegistry) Deregister(ctx context.Context, service string, instance
 	} else if token != "" {
 		q.Set("accessToken", token)
 	}
-	_, err = r.request(ctx, http.MethodDelete, "/nacos/v1/ns/instance", q)
-	return err
+	if _, err := r.request(ctx, http.MethodDelete, "/nacos/v1/ns/instance", q); err != nil {
+		return errs.Wrap(err, "Cannot deregister the instance [{0}] of the service [{1}] from Nacos", instance.Addr, service)
+	}
+	return nil
 }
 
 // heartbeat 定期发送心跳，维持实例在注册中心里的存活状态。
@@ -183,23 +201,35 @@ func (r *nacosRegistry) heartbeat(ctx context.Context, service string, instance 
 		log.ErrorErrF("Cannot keep the instance [{0}] of the service [{1}] alive", err, instance.Addr, service)
 		return
 	}
+	ticker := time.NewTicker(r.cfg.HeartbeatInterval)
+	defer ticker.Stop()
 	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
+			// 实例已注销，心跳随之结束，这不是心跳失败。
 			return
-		case <-time.After(r.cfg.HeartbeatInterval):
+		case <-ticker.C:
 		}
-		if err := r.beat(ctx, service, host, port, instance); err != nil {
-			failures++
-			if failures >= 3 {
-				log.ErrorErrF("Cannot keep the instance [{0}] of the service [{1}] alive", err, instance.Addr, service)
-			} else {
-				log.WarnErrF("Cannot keep the instance [{0}] of the service [{1}] alive", err, instance.Addr, service)
-			}
+		// 发心跳前先确认上下文没有被取消，避免把主动中止算成心跳失败。
+		if ctx.Err() != nil {
+			return
+		}
+		beatErr := r.beat(ctx, service, host, port, instance)
+		if beatErr == nil {
+			failures = 0
 			continue
 		}
-		failures = 0
+		if errors.Is(beatErr, context.Canceled) {
+			// 心跳因为注销而中止，不计失败，也不打日志。
+			return
+		}
+		failures++
+		if failures >= 3 {
+			log.ErrorErrF("Cannot keep the instance [{0}] of the service [{1}] alive", beatErr, instance.Addr, service)
+		} else {
+			log.WarnErrF("Cannot keep the instance [{0}] of the service [{1}] alive", beatErr, instance.Addr, service)
+		}
 	}
 }
 
@@ -216,7 +246,7 @@ func (r *nacosRegistry) beat(ctx context.Context, service, host, port string, in
 	}
 	raw, err := json.Marshal(beat)
 	if err != nil {
-		return err
+		return errs.Wrap(err, "Cannot serialize the heart beat of the instance [{0}] of the service [{1}]", instance.Addr, service)
 	}
 	q := url.Values{}
 	q.Set("serviceName", service)
@@ -232,8 +262,16 @@ func (r *nacosRegistry) beat(ctx context.Context, service, host, port string, in
 	} else if token != "" {
 		q.Set("accessToken", token)
 	}
-	_, err = r.request(ctx, http.MethodPost, "/nacos/v1/ns/instance/beat", q)
-	return err
+	if _, err := r.request(ctx, http.MethodPost, "/nacos/v1/ns/instance/beat", q); err != nil {
+		return errs.Wrap(err, "Cannot send the heart beat of the instance [{0}] of the service [{1}]", instance.Addr, service)
+	}
+	return nil
+}
+
+// registrationKey 返回已登记实例的键，格式为 "服务名@地址"。
+// 带上地址是为了让同一个服务名的多个实例互不干扰。
+func registrationKey(service, addr string) string {
+	return service + "@" + addr
 }
 
 // splitInstanceAddr 把实例地址拆成主机与端口。
@@ -332,7 +370,7 @@ func (r *nacosRegistry) accessToken(ctx context.Context) (string, error) {
 	form.Set("password", r.cfg.Password)
 	body, err := r.post(ctx, "/nacos/v1/auth/login", form)
 	if err != nil {
-		return "", err
+		return "", errs.Wrap(err, "Cannot log in to Nacos")
 	}
 	var resp struct {
 		AccessToken string `json:"accessToken"`
