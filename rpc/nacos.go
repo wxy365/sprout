@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wxy365/basal/errs"
@@ -32,6 +33,9 @@ type NacosConfig struct {
 	Password string
 	// Interval 是实例列表的轮询间隔，默认 5 秒。
 	Interval time.Duration
+	// HeartbeatInterval 是维持实例存活的心跳间隔，默认 5 秒。
+	// 它只作用于服务端的登记，客户端不使用该字段。
+	HeartbeatInterval time.Duration
 	// Service 是注册中心侧的服务名，默认与 gRPC 服务名相同。
 	Service string
 }
@@ -57,6 +61,20 @@ type nacosRegistry struct {
 	token string
 	// tokenExpiry 是访问令牌的过期时刻。
 	tokenExpiry time.Time
+	// mu 保护下面的状态。
+	mu sync.Mutex
+	// registered 是已登记的实例，键为 "服务名"。
+	registered map[string]*registeredInstance
+}
+
+// registeredInstance 是一个已登记的实例及其心跳。
+type registeredInstance struct {
+	// service 是实例所属的服务名。
+	service string
+	// instance 是实例本身。
+	instance Instance
+	// cancel 停止该实例的心跳。
+	cancel context.CancelFunc
 }
 
 // NewNacosRegistry 创建一个 Nacos 注册中心。
@@ -73,7 +91,14 @@ func newNacosRegistry(cfg NacosConfig) (Registry, error) {
 	if cfg.Interval <= 0 {
 		cfg.Interval = 5 * time.Second
 	}
-	return &nacosRegistry{cfg: cfg, client: &http.Client{Timeout: 10 * time.Second}}, nil
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = 5 * time.Second
+	}
+	return &nacosRegistry{
+		cfg:        cfg,
+		client:     &http.Client{Timeout: 10 * time.Second},
+		registered: map[string]*registeredInstance{},
+	}, nil
 }
 
 // Discover 订阅实例列表，按间隔轮询并在实例集合变化时推送。
@@ -83,14 +108,141 @@ func (r *nacosRegistry) Discover(ctx context.Context, service string) (<-chan []
 	return ch, nil
 }
 
-// Register 登记一个服务提供者实例。Task 2 会替换成真正的实现。
+// Register 登记一个服务提供者实例，并启动维持该实例存活的心跳。
 func (r *nacosRegistry) Register(ctx context.Context, service string, instance Instance) error {
-	return errs.New("The Nacos registry does not support the registration yet")
+	host, port, err := splitInstanceAddr(instance.Addr)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("serviceName", service)
+	q.Set("groupName", r.cfg.Group)
+	q.Set("ip", host)
+	q.Set("port", port)
+	q.Set("ephemeral", "true")
+	if r.cfg.Namespace != "" {
+		q.Set("namespaceId", r.cfg.Namespace)
+	}
+	if token, err := r.accessToken(ctx); err != nil {
+		return err
+	} else if token != "" {
+		q.Set("accessToken", token)
+	}
+	body, err := r.request(ctx, http.MethodPost, "/nacos/v1/ns/instance", q)
+	if err != nil {
+		return err
+	}
+	if string(body) != "ok" {
+		return errs.New("The Nacos registry refused to register the instance [{0}] of the service [{1}]", instance.Addr, service)
+	}
+
+	// 登记成功后维持心跳，让注册中心在进程意外退出后自动摘除该实例。
+	beatCtx, cancel := context.WithCancel(context.Background())
+	r.mu.Lock()
+	r.registered[service] = &registeredInstance{service: service, instance: instance, cancel: cancel}
+	r.mu.Unlock()
+	go r.heartbeat(beatCtx, service, instance)
+	return nil
 }
 
-// Deregister 注销一个服务提供者实例。Task 2 会替换成真正的实现。
+// Deregister 注销一个服务提供者实例，并停止维持该实例存活的心跳。
 func (r *nacosRegistry) Deregister(ctx context.Context, service string, instance Instance) error {
-	return errs.New("The Nacos registry does not support the deregistration yet")
+	r.mu.Lock()
+	if entry, ok := r.registered[service]; ok {
+		entry.cancel()
+		delete(r.registered, service)
+	}
+	r.mu.Unlock()
+
+	host, port, err := splitInstanceAddr(instance.Addr)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("serviceName", service)
+	q.Set("groupName", r.cfg.Group)
+	q.Set("ip", host)
+	q.Set("port", port)
+	q.Set("ephemeral", "true")
+	if r.cfg.Namespace != "" {
+		q.Set("namespaceId", r.cfg.Namespace)
+	}
+	if token, err := r.accessToken(ctx); err != nil {
+		return err
+	} else if token != "" {
+		q.Set("accessToken", token)
+	}
+	_, err = r.request(ctx, http.MethodDelete, "/nacos/v1/ns/instance", q)
+	return err
+}
+
+// heartbeat 定期发送心跳，维持实例在注册中心里的存活状态。
+func (r *nacosRegistry) heartbeat(ctx context.Context, service string, instance Instance) {
+	host, port, err := splitInstanceAddr(instance.Addr)
+	if err != nil {
+		log.ErrorErrF("Cannot keep the instance [{0}] of the service [{1}] alive", err, instance.Addr, service)
+		return
+	}
+	failures := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(r.cfg.HeartbeatInterval):
+		}
+		if err := r.beat(ctx, service, host, port, instance); err != nil {
+			failures++
+			if failures >= 3 {
+				log.ErrorErrF("Cannot keep the instance [{0}] of the service [{1}] alive", err, instance.Addr, service)
+			} else {
+				log.WarnErrF("Cannot keep the instance [{0}] of the service [{1}] alive", err, instance.Addr, service)
+			}
+			continue
+		}
+		failures = 0
+	}
+}
+
+// beat 发送一次心跳。
+func (r *nacosRegistry) beat(ctx context.Context, service, host, port string, instance Instance) error {
+	beat := map[string]any{
+		"serviceName": service,
+		"ip":          host,
+		"port":        port,
+		"cluster":     "DEFAULT",
+		"weight":      1.0,
+		"metadata":    instance.Metadata,
+		"scheduled":   true,
+	}
+	raw, err := json.Marshal(beat)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("serviceName", service)
+	q.Set("groupName", r.cfg.Group)
+	q.Set("ip", host)
+	q.Set("port", port)
+	q.Set("beat", string(raw))
+	if r.cfg.Namespace != "" {
+		q.Set("namespaceId", r.cfg.Namespace)
+	}
+	if token, err := r.accessToken(ctx); err != nil {
+		return err
+	} else if token != "" {
+		q.Set("accessToken", token)
+	}
+	_, err = r.request(ctx, http.MethodPost, "/nacos/v1/ns/instance/beat", q)
+	return err
+}
+
+// splitInstanceAddr 把实例地址拆成主机与端口。
+func splitInstanceAddr(addr string) (string, string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", "", errs.Wrap(err, "The instance address [{0}] is invalid", addr)
+	}
+	return host, port, nil
 }
 
 // poll 轮询实例列表。
@@ -167,9 +319,14 @@ func (r *nacosRegistry) accessToken(ctx context.Context) (string, error) {
 	if r.cfg.Username == "" {
 		return "", nil
 	}
+	r.mu.Lock()
 	if r.token != "" && time.Now().Before(r.tokenExpiry) {
-		return r.token, nil
+		token := r.token
+		r.mu.Unlock()
+		return token, nil
 	}
+	r.mu.Unlock()
+
 	form := url.Values{}
 	form.Set("username", r.cfg.Username)
 	form.Set("password", r.cfg.Password)
@@ -188,15 +345,22 @@ func (r *nacosRegistry) accessToken(ctx context.Context) (string, error) {
 	if ttl <= 0 {
 		ttl = 18000
 	}
+	r.mu.Lock()
 	r.token = resp.AccessToken
 	// 提前一分钟刷新，避免令牌在请求途中过期。
 	r.tokenExpiry = time.Now().Add(time.Duration(ttl-60) * time.Second)
-	return r.token, nil
+	r.mu.Unlock()
+	return resp.AccessToken, nil
 }
 
 // get 发起一次 GET 请求。
 func (r *nacosRegistry) get(ctx context.Context, path string, q url.Values) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.baseURL()+path+"?"+q.Encode(), nil)
+	return r.request(ctx, http.MethodGet, path, q)
+}
+
+// request 发起一次带查询参数的请求。
+func (r *nacosRegistry) request(ctx context.Context, method, path string, q url.Values) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, r.baseURL()+path+"?"+q.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}

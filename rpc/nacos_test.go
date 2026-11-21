@@ -72,12 +72,18 @@ func TestNacosRegistryDiscoversTheInstances(t *testing.T) {
 
 // TestNacosRegistryPushesTheChanges 验证实例集合变化时会被推送。
 func TestNacosRegistryPushesTheChanges(t *testing.T) {
+	// mu 保护 current。handler 在自己的 goroutine 里读它，测试在另一个
+	// goroutine 里写它，因此需要加锁，否则 -race 会报竞态。
+	var mu sync.RWMutex
 	var current = []map[string]any{
 		{"ip": "10.0.0.1", "port": 8080, "healthy": true, "enabled": true, "weight": 1.0},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/nacos/v1/ns/instance/list", func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{"hosts": current})
+		mu.RLock()
+		hosts := current
+		mu.RUnlock()
+		json.NewEncoder(w).Encode(map[string]any{"hosts": hosts})
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -100,10 +106,12 @@ func TestNacosRegistryPushesTheChanges(t *testing.T) {
 		t.Fatalf("the instances = %d, want 1", len(first))
 	}
 
+	mu.Lock()
 	current = []map[string]any{
 		{"ip": "10.0.0.1", "port": 8080, "healthy": true, "enabled": true, "weight": 1.0},
 		{"ip": "10.0.0.2", "port": 8080, "healthy": true, "enabled": true, "weight": 1.0},
 	}
+	mu.Unlock()
 	select {
 	case second := <-ch:
 		if len(second) != 2 {
@@ -196,4 +204,124 @@ func (r *fakeRegistry) deregisteredInstances() []Instance {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]Instance(nil), r.deregistered...)
+}
+
+// TestNacosRegistryRegistersTheInstance 验证登记会调用 Nacos 的实例注册接口。
+func TestNacosRegistryRegistersTheInstance(t *testing.T) {
+	var gotMethod, gotPath, gotService, gotGroup, gotIP, gotPort string
+	var gotToken string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		q := r.URL.Query()
+		gotService = q.Get("serviceName")
+		gotGroup = q.Get("groupName")
+		gotIP = q.Get("ip")
+		gotPort = q.Get("port")
+		gotToken = q.Get("accessToken")
+		w.Write([]byte("ok"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	reg, err := newNacosRegistry(NacosConfig{Servers: []string{srv.URL}, Group: "DEFAULT_GROUP"})
+	if err != nil {
+		t.Fatalf("newNacosRegistry: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := reg.Register(ctx, "demo.Greeter", Instance{Addr: "10.0.0.9:9090"}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	defer reg.Deregister(ctx, "demo.Greeter", Instance{Addr: "10.0.0.9:9090"})
+
+	if gotMethod != http.MethodPost {
+		t.Errorf("the method = %q, want POST", gotMethod)
+	}
+	if gotPath != "/nacos/v1/ns/instance" {
+		t.Errorf("the path = %q", gotPath)
+	}
+	if gotService != "demo.Greeter" {
+		t.Errorf("the serviceName = %q", gotService)
+	}
+	if gotGroup != "DEFAULT_GROUP" {
+		t.Errorf("the groupName = %q", gotGroup)
+	}
+	if gotIP != "10.0.0.9" {
+		t.Errorf("the ip = %q", gotIP)
+	}
+	if gotPort != "9090" {
+		t.Errorf("the port = %q", gotPort)
+	}
+	if gotToken != "" {
+		t.Errorf("the accessToken = %q, want empty without a username", gotToken)
+	}
+}
+
+// TestNacosRegistryDeregistersTheInstance 验证注销会调用 Nacos 的实例注销接口。
+func TestNacosRegistryDeregistersTheInstance(t *testing.T) {
+	var gotMethod string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		w.Write([]byte("ok"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	reg, err := newNacosRegistry(NacosConfig{Servers: []string{srv.URL}})
+	if err != nil {
+		t.Fatalf("newNacosRegistry: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	inst := Instance{Addr: "10.0.0.9:9090"}
+	if err := reg.Register(ctx, "demo.Greeter", inst); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := reg.Deregister(ctx, "demo.Greeter", inst); err != nil {
+		t.Fatalf("Deregister: %v", err)
+	}
+	if gotMethod != http.MethodDelete {
+		t.Errorf("the method = %q, want DELETE", gotMethod)
+	}
+}
+
+// TestNacosRegistryKeepsTheInstanceAlive 验证登记后会自动发送心跳。
+func TestNacosRegistryKeepsTheInstanceAlive(t *testing.T) {
+	beats := make(chan string, 4)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/nacos/v1/ns/instance/beat", func(w http.ResponseWriter, r *http.Request) {
+		beats <- r.URL.Query().Get("serviceName")
+		w.Write([]byte("ok"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	reg, err := newNacosRegistry(NacosConfig{
+		Servers:           []string{srv.URL},
+		HeartbeatInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("newNacosRegistry: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	inst := Instance{Addr: "10.0.0.9:9090"}
+	if err := reg.Register(ctx, "demo.Greeter", inst); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	select {
+	case got := <-beats:
+		if got != "demo.Greeter" {
+			t.Errorf("the heart beat serviceName = %q", got)
+		}
+	case <-ctx.Done():
+		t.Fatalf("no heart beat received")
+	}
+	reg.Deregister(ctx, "demo.Greeter", inst)
 }
