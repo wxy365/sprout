@@ -262,7 +262,8 @@ func (r *nacosRegistry) beat(ctx context.Context, service, host, port string, in
 	} else if token != "" {
 		q.Set("accessToken", token)
 	}
-	if _, err := r.request(ctx, http.MethodPost, "/nacos/v1/ns/instance/beat", q); err != nil {
+	// Nacos 的心跳接口只暴露 PUT，用 POST 打过去会得到 501。
+	if _, err := r.request(ctx, http.MethodPut, "/nacos/v1/ns/instance/beat", q); err != nil {
 		return errs.Wrap(err, "Cannot send the heart beat of the instance [{0}] of the service [{1}]", instance.Addr, service)
 	}
 	return nil

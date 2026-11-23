@@ -273,13 +273,17 @@ POST /nacos/v1/ns/instance
 （默认 5 秒）发送一次心跳：
 
 ```
-POST /nacos/v1/ns/instance/beat
+PUT /nacos/v1/ns/instance/beat
      ?serviceName={gRPC 服务名}
      &groupName={group}
      &ip={ip}
      &port={port}
      &beat={心跳 JSON}
 ```
+
+心跳接口只暴露 `PUT`。用 `POST` 打过去，Nacos 会返回 `501 Not Implemented`
+（`no such api:POST:/nacos/v1/ns/instance/beat`），实例不会续约，于是被注册中心
+在心跳超时（默认 15 秒）后摘除。
 
 心跳 JSON 形如：
 

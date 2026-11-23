@@ -298,14 +298,16 @@ func TestNacosRegistryKeepsTheInstanceAlive(t *testing.T) {
 	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
 	})
-	mux.HandleFunc("/nacos/v1/ns/instance/beat", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/nacos/v1/ns/instance/beat", nacosBeatHandler(func(r *http.Request) {
+		if r.Method != http.MethodPut {
+			return
+		}
 		// 非阻塞发送，避免测试消费不及时时 handler 阻塞，导致 srv.Close() 一直等待。
 		select {
 		case beats <- r.URL.Query().Get("serviceName"):
 		default:
 		}
-		w.Write([]byte("ok"))
-	})
+	}))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -333,6 +335,57 @@ func TestNacosRegistryKeepsTheInstanceAlive(t *testing.T) {
 	reg.Deregister(ctx, "demo.Greeter", inst)
 }
 
+// TestNacosRegistryBeatsWithPut 验证心跳用 PUT 发出。
+// Nacos 的心跳接口只暴露 PUT，用 POST 打过去会得到 501，实例会在心跳超时后被摘除。
+func TestNacosRegistryBeatsWithPut(t *testing.T) {
+	var mu sync.Mutex
+	var gotMethod string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/nacos/v1/ns/instance/beat", nacosBeatHandler(func(r *http.Request) {
+		mu.Lock()
+		gotMethod = r.Method
+		mu.Unlock()
+	}))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	reg, err := newNacosRegistry(NacosConfig{
+		Servers:           []string{srv.URL},
+		HeartbeatInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("newNacosRegistry: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	inst := Instance{Addr: "10.0.0.9:9090"}
+	if err := reg.Register(ctx, "demo.Greeter", inst); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	defer reg.Deregister(ctx, "demo.Greeter", inst)
+
+	// 等到第一个心跳到达。
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		method := gotMethod
+		mu.Unlock()
+		if method != "" {
+			if method != http.MethodPut {
+				t.Errorf("the heart beat method = %q, want %q", method, http.MethodPut)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no heart beat received")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestNacosRegistryTellsTheInstancesApart 验证同一服务名的多个实例互不干扰。
 func TestNacosRegistryTellsTheInstancesApart(t *testing.T) {
 	rec := &instanceRecorder{deleted: map[string]int{}, beats: map[string]int{}}
@@ -344,11 +397,13 @@ func TestNacosRegistryTellsTheInstancesApart(t *testing.T) {
 		}
 		w.Write([]byte("ok"))
 	})
-	mux.HandleFunc("/nacos/v1/ns/instance/beat", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/nacos/v1/ns/instance/beat", nacosBeatHandler(func(r *http.Request) {
+		if r.Method != http.MethodPut {
+			return
+		}
 		q := r.URL.Query()
 		rec.addBeat(q.Get("ip") + ":" + q.Get("port"))
-		w.Write([]byte("ok"))
-	})
+	}))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -439,6 +494,24 @@ func TestNacosRegistrySendsTheMetadata(t *testing.T) {
 		if got[k] != v {
 			t.Errorf("the metadata [%s] = %q, want %q", k, got[k], v)
 		}
+	}
+}
+
+// nacosBeatHandler 返回模拟 Nacos 心跳接口的 handler。
+// Nacos 只暴露 PUT /nacos/v1/ns/instance/beat，其它方法一律返回 501，
+// 状态码与响应体都与真实 Nacos 一致。这样心跳的方法一旦用错，mock 不会把它掩盖掉。
+// onBeat 会被每一个心跳请求调用，用来记录方法与参数。
+func nacosBeatHandler(onBeat func(r *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if onBeat != nil {
+			onBeat(r)
+		}
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusNotImplemented)
+			w.Write([]byte(`{"status":501,"error":"Not Implemented","message":"no such api:` + r.Method + `:/nacos/v1/ns/instance/beat"}`))
+			return
+		}
+		w.Write([]byte("ok"))
 	}
 }
 

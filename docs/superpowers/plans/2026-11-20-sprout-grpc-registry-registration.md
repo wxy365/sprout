@@ -543,7 +543,7 @@ func (r *nacosRegistry) beat(ctx context.Context, service, host, port string, in
 	} else if token != "" {
 		q.Set("accessToken", token)
 	}
-	_, err = r.request(ctx, http.MethodPost, "/nacos/v1/ns/instance/beat", q)
+	_, err = r.request(ctx, http.MethodPut, "/nacos/v1/ns/instance/beat", q)
 	return err
 }
 
@@ -558,7 +558,9 @@ func splitInstanceAddr(addr string) (string, string, error) {
 ```
 
 **注意**：`Deregister` 与 `Register` 用的是同一个路径，但方法不同，上面的
-`request` 辅助函数分别用 `http.MethodDelete` 与 `http.MethodPost`。
+`request` 辅助函数分别用 `http.MethodDelete` 与 `http.MethodPost`。心跳走的是另一个
+路径 `/nacos/v1/ns/instance/beat`，它只接受 `http.MethodPut`——Nacos 对 `POST`
+返回 `501`，实例因此不会续约，会被注册中心在心跳超时后摘除。
 
 **注意**：`nacos.go` 需要新增 `encoding/json` 与 `sync` 两个 import；`net` 与 `net/url` 已经在用。
 
