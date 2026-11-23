@@ -53,6 +53,12 @@ type Server struct {
 	addr string
 	// registered 是已登记的实例，键为 gRPC 服务名。
 	registered map[string]Instance
+	// stopped 表示服务端已经停止。停止之后才到达的登记会被立即注销，
+	// 避免实例留在注册中心里变成没人认领的僵尸实例。
+	stopped bool
+	// outboundIP 探测本机出站地址的函数，默认用 localOutboundIP。
+	// 留成字段是为了让测试能注入一次失败的探测。
+	outboundIP func() (string, error)
 }
 
 // serverCfg 是 app.grpc_servers 配置项。
@@ -194,39 +200,42 @@ func (s *Server) registerInstances(ctx context.Context, addr string, port uint16
 		}
 		if err := s.Registry.Register(ctx, svc.Name, inst); err != nil {
 			// 登记中途失败时，把已经登记的服务注销掉，避免留下没人认领的实例。
-			for done, doneInst := range registered {
-				if derr := s.Registry.Deregister(ctx, done, doneInst); derr != nil {
-					log.WarnErrF("Cannot deregister the service [{0}] from the registry", derr, done)
-				}
-			}
-			return errs.Wrap(err, "Cannot register the service [{0}] to the registry", svc.Name)
+			s.deregisterRegistered(ctx, registered)
+			return errs.Wrap(err, "Cannot register the service [{0}] [{1}] to the registry", svc.Name, inst.Addr)
 		}
 		registered[svc.Name] = inst
 	}
+
 	s.mu.Lock()
-	s.registered = registered
+	stopped := s.stopped
+	if !stopped {
+		s.registered = registered
+	}
 	s.mu.Unlock()
+	if stopped {
+		// 服务端在登记期间已经停了，把刚登记的实例注销掉，
+		// 否则它们会留在注册中心里，变成没人认领的僵尸实例。
+		log.Info("The gRPC server [{0}] was stopped while registering, the registered instances are deregistered", s.Name)
+		s.deregisterRegistered(ctx, registered)
+	}
 	return nil
 }
 
-// deregisterInstances 注销全部已登记的实例。
-func (s *Server) deregisterInstances(ctx context.Context) {
-	s.mu.Lock()
-	registered := s.registered
-	s.registered = nil
-	s.mu.Unlock()
-	if s.Registry == nil {
+// deregisterRegistered 注销给定的实例。注销失败只告警——进程即将退出，重试没有意义。
+func (s *Server) deregisterRegistered(ctx context.Context, registered map[string]Instance) {
+	if s.Registry == nil || len(registered) == 0 {
 		return
 	}
 	for service, inst := range registered {
 		if err := s.Registry.Deregister(ctx, service, inst); err != nil {
-			log.WarnErrF("Cannot deregister the service [{0}] from the registry", err, service)
+			log.WarnErrF("Cannot deregister the service [{0}] [{1}] from the registry", err, service, inst.Addr)
 		}
 	}
 }
 
 // registryAddress 推导向注册中心登记的 IP。优先用显式配置，其次用监听地址，
-// 监听地址是通配地址时探测本机的出站地址。
+// 监听地址是通配地址时探测本机的出站地址。探测失败时退回监听地址，
+// 退回的地址仍不可用时返回错误，由调用方按失败策略处理。
 func (s *Server) registryAddress(lis net.Listener) (string, error) {
 	if s.RegistryIP != "" {
 		return s.RegistryIP, nil
@@ -235,14 +244,36 @@ func (s *Server) registryAddress(lis net.Listener) (string, error) {
 	if err != nil {
 		return "", errs.Wrap(err, "Cannot read the listening address [{0}]", lis.Addr())
 	}
-	if host != "" && !net.ParseIP(host).IsUnspecified() {
+	if usableRegistryHost(host) {
 		return host, nil
 	}
-	outbound, err := localOutboundIP()
-	if err != nil {
-		return "", err
+	outbound, err := s.probeOutboundIP()
+	if err == nil {
+		return outbound, nil
 	}
-	return outbound, nil
+	// 探测出站地址失败时退回监听地址；退回的地址仍是通配地址，就拿不到可登记的地址。
+	if !usableRegistryHost(host) {
+		return "", errs.Wrap(err, "Cannot detect the outbound address of this host to register the gRPC server [{0}] on the address [{1}]", s.Name, lis.Addr())
+	}
+	return host, nil
+}
+
+// probeOutboundIP 探测本机的出站地址。
+func (s *Server) probeOutboundIP() (string, error) {
+	if s.outboundIP != nil {
+		return s.outboundIP()
+	}
+	return localOutboundIP()
+}
+
+// usableRegistryHost 判断监听地址的主机部分能不能作为登记地址。
+// 通配地址与空地址都不能用，客户端拿到它们连不上服务端。
+func usableRegistryHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsUnspecified()
 }
 
 // localOutboundIP 探测本机的出站地址。UDP 连接不会真正发送数据，
@@ -291,12 +322,14 @@ func (s *Server) Start() error {
 	// 登记要在监听成功之后，因为登记需要真实端口。
 	// 没有注册中心时不做登记，行为与接入登记之前完全一致。
 	if s.Registry != nil {
+		// 先算出登记地址，再登记。两步的错误合并成同一个错误，
+		// 统一走一次失败策略：严格模式关掉监听器并返回错误，
+		// 非严格模式只告警，服务照常启动。
 		registryAddr, err := s.registryAddress(lis)
-		if err != nil {
-			lis.Close()
-			return err
+		if err == nil {
+			err = s.registerInstances(context.Background(), registryAddr, port)
 		}
-		if err := s.registerInstances(context.Background(), registryAddr, port); err != nil {
+		if err != nil {
 			if s.RegistryStrict {
 				// 严格模式下必须先关掉监听器再返回，否则套接字泄漏、端口被占。
 				lis.Close()
@@ -334,12 +367,17 @@ func (s *Server) Addr() string {
 func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	gs := s.server
+	// 置位停止标志：Stop 之后才到达的登记会被立即注销，
+	// 否则那些实例会留在注册中心里，变成没人认领的僵尸实例。
+	s.stopped = true
+	registered := s.registered
+	s.registered = nil
 	s.mu.Unlock()
 	if gs == nil {
 		return nil
 	}
 	// 先注销再停止服务，这样注册中心里不会拿到即将失效的实例。
-	s.deregisterInstances(ctx)
+	s.deregisterRegistered(ctx, registered)
 	done := make(chan struct{})
 	go func() {
 		gs.GracefulStop()

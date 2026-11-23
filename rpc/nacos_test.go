@@ -178,6 +178,8 @@ type fakeRegistry struct {
 	deregistered []registration
 	// registerErr 是登记时返回的错误。
 	registerErr error
+	// registerHook 在登记时被调用，用来把测试的时序固定住。
+	registerHook func(service string)
 }
 
 // Discover 返回实例列表的更新通道。
@@ -187,6 +189,10 @@ func (r *fakeRegistry) Discover(ctx context.Context, service string) (<-chan []I
 
 // Register 记录一次登记。
 func (r *fakeRegistry) Register(ctx context.Context, service string, instance Instance) error {
+	// 钩子在锁外调用，测试可以在钩子里阻塞登记而不挡住其它访问。
+	if r.registerHook != nil {
+		r.registerHook(service)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.registerErr != nil {

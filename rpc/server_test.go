@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -346,4 +347,118 @@ func silenceWarnings(t *testing.T) {
 	t.Cleanup(func() {
 		log.SetLevel(level)
 	})
+}
+
+// TestTheServerStartsWhenTheAddressDerivationFails 验证非严格模式下地址推导失败
+// 只告警，服务端照常启动并提供服务。
+func TestTheServerStartsWhenTheAddressDerivationFails(t *testing.T) {
+	// 地址推导失败会打一条告警，测试期间把日志级别调到 ERROR，保持输出干净。
+	silenceWarnings(t)
+	reg := &fakeRegistry{ch: make(chan []Instance, 1)}
+	srv := &Server{Name: "test", ShutdownTimeout: 2 * time.Second, Registry: reg}
+	srv.outboundIP = func() (string, error) {
+		return "", errors.New("there is no outbound route")
+	}
+	srv.addService(helloService())
+	go srv.Start()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Stop(ctx)
+	})
+	// 地址拿不到不应该影响服务能力：真的调一次 Hello，确认服务照常提供。
+	callHello(t, waitForServerAddr(t, srv), "wxy")
+	if got := len(reg.registeredInstances()); got != 0 {
+		t.Errorf("the registered instances = %d, want 0", got)
+	}
+}
+
+// TestTheServerFailsToStartWhenTheAddressDerivationFails 验证严格模式下地址推导失败
+// 会关闭监听器并返回错误。
+func TestTheServerFailsToStartWhenTheAddressDerivationFails(t *testing.T) {
+	reg := &fakeRegistry{ch: make(chan []Instance, 1)}
+	srv := &Server{Name: "test", ShutdownTimeout: 2 * time.Second, Registry: reg, RegistryStrict: true}
+	srv.outboundIP = func() (string, error) {
+		return "", errors.New("there is no outbound route")
+	}
+	srv.addService(helloService())
+	err := srv.Start()
+	if err == nil {
+		t.Fatalf("the start should fail when the address cannot be derived")
+	}
+	var e *errs.Err
+	if !errors.As(err, &e) {
+		t.Errorf("the error should be classified as an *errs.Err: %v", err)
+	}
+	// 严格模式下监听器必须被关闭，否则端口一直被占住。
+	port := srv.Port
+	if port == 0 {
+		t.Fatalf("the server did not record the real port")
+	}
+	lis, lerr := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if lerr != nil {
+		t.Fatalf("the listening socket leaked on the port [%d]: %v", port, lerr)
+	}
+	lis.Close()
+}
+
+// TestTheServerDoesNotProbeTheOutboundAddressWithoutARegistry 验证没有注册中心时
+// Start() 不做任何出站探测，行为与接入登记之前完全一致。
+func TestTheServerDoesNotProbeTheOutboundAddressWithoutARegistry(t *testing.T) {
+	var probes int32
+	srv := &Server{Name: "test", ShutdownTimeout: 2 * time.Second}
+	// 探测一旦发生就会失败。没有注册中心时不能因此让服务端起不来。
+	srv.outboundIP = func() (string, error) {
+		atomic.AddInt32(&probes, 1)
+		return "", errors.New("there is no outbound route")
+	}
+	srv.addService(helloService())
+	go srv.Start()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Stop(ctx)
+	})
+	callHello(t, waitForServerAddr(t, srv), "wxy")
+	if got := atomic.LoadInt32(&probes); got != 0 {
+		t.Errorf("the outbound address was probed %d times, want 0", got)
+	}
+}
+
+// TestTheServerDeregistersTheInstancesStoppedWhileRegistering 验证在登记进行中停止
+// 服务端时，刚登记的实例也会被注销，不会留在注册中心里变成僵尸实例。
+func TestTheServerDeregistersTheInstancesStoppedWhileRegistering(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	reg := &fakeRegistry{ch: make(chan []Instance, 1)}
+	// 把登记卡住，好让服务端在登记进行中被停掉。
+	reg.registerHook = func(service string) {
+		close(started)
+		<-release
+	}
+	srv := &Server{Name: "test", ShutdownTimeout: 2 * time.Second, Registry: reg}
+	srv.addService(helloService())
+	go srv.Start()
+
+	// 等登记开始，然后在登记进行中停掉服务端。
+	<-started
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	srv.Stop(ctx)
+	// 放行登记，登记返回时服务端已经停了。
+	close(release)
+
+	// 刚登记的实例必须被注销。
+	waitFor(t, func() bool { return len(reg.deregisteredInstances()) == 1 })
+	if got := len(reg.registeredInstances()); got != 1 {
+		t.Errorf("the registered instances = %d, want 1", got)
+	}
+	// 注销只发生一次，不能重复注销。
+	time.Sleep(100 * time.Millisecond)
+	if got := len(reg.deregisteredInstances()); got != 1 {
+		t.Errorf("the deregistered instances = %d, want 1", got)
+	}
+	if names := reg.deregisteredServiceNames(); len(names) != 1 || names[0] != "demo.Greeter" {
+		t.Errorf("the deregistered service names = %v, want [demo.Greeter]", names)
+	}
 }
