@@ -156,6 +156,15 @@ func TestClientResolvesTheAddressesFromTheRegistry(t *testing.T) {
 	}
 }
 
+// registration 记录一次登记或注销。登记与注销都用 gRPC 服务名做键，
+// 因此这里把服务名一起记下来，测试才能断言登记用的键。
+type registration struct {
+	// service 是登记或注销用的服务名。
+	service string
+	// instance 是被登记或注销的实例。
+	instance Instance
+}
+
 // fakeRegistry 是一个可控的注册中心。
 type fakeRegistry struct {
 	// ch 是实例列表的更新通道。
@@ -164,9 +173,9 @@ type fakeRegistry struct {
 	// goroutine 里读取，因此需要加锁，否则 -race 会报竞态。
 	mu sync.Mutex
 	// registered 是已登记的实例。
-	registered []Instance
+	registered []registration
 	// deregistered 是已注销的实例。
-	deregistered []Instance
+	deregistered []registration
 	// registerErr 是登记时返回的错误。
 	registerErr error
 }
@@ -183,7 +192,7 @@ func (r *fakeRegistry) Register(ctx context.Context, service string, instance In
 	if r.registerErr != nil {
 		return r.registerErr
 	}
-	r.registered = append(r.registered, instance)
+	r.registered = append(r.registered, registration{service: service, instance: instance})
 	return nil
 }
 
@@ -191,7 +200,7 @@ func (r *fakeRegistry) Register(ctx context.Context, service string, instance In
 func (r *fakeRegistry) Deregister(ctx context.Context, service string, instance Instance) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.deregistered = append(r.deregistered, instance)
+	r.deregistered = append(r.deregistered, registration{service: service, instance: instance})
 	return nil
 }
 
@@ -199,14 +208,46 @@ func (r *fakeRegistry) Deregister(ctx context.Context, service string, instance 
 func (r *fakeRegistry) registeredInstances() []Instance {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]Instance(nil), r.registered...)
+	return instancesOf(r.registered)
+}
+
+// registeredServiceNames 返回已登记的服务名。
+func (r *fakeRegistry) registeredServiceNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return servicesOf(r.registered)
 }
 
 // deregisteredInstances 返回已注销的实例。
 func (r *fakeRegistry) deregisteredInstances() []Instance {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]Instance(nil), r.deregistered...)
+	return instancesOf(r.deregistered)
+}
+
+// deregisteredServiceNames 返回已注销的服务名。
+func (r *fakeRegistry) deregisteredServiceNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return servicesOf(r.deregistered)
+}
+
+// instancesOf 取出登记记录里的实例。
+func instancesOf(list []registration) []Instance {
+	instances := make([]Instance, 0, len(list))
+	for _, e := range list {
+		instances = append(instances, e.instance)
+	}
+	return instances
+}
+
+// servicesOf 取出登记记录里的服务名。
+func servicesOf(list []registration) []string {
+	services := make([]string, 0, len(list))
+	for _, e := range list {
+		services = append(services, e.service)
+	}
+	return services
 }
 
 // TestNacosRegistryRegistersTheInstance 验证登记会调用 Nacos 的实例注册接口。

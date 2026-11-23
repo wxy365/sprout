@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -35,6 +36,13 @@ type Server struct {
 	Debug bool
 	// ShutdownTimeout 是优雅停止的等待时长。
 	ShutdownTimeout time.Duration
+	// Registry 是服务注册中心。为 nil 时该服务端不向注册中心登记自己。
+	Registry Registry
+	// RegistryStrict 为 true 时，登记失败即启动失败。
+	// 默认 false，即登记失败只告警，服务照常启动。
+	RegistryStrict bool
+	// RegistryIP 是向注册中心登记的 IP。为空时从监听地址推导。
+	RegistryIP string
 
 	mu sync.Mutex
 	// services 是挂载到该服务端的服务。
@@ -43,6 +51,8 @@ type Server struct {
 	server *grpc.Server
 	// addr 是服务端实际监听的地址。
 	addr string
+	// registered 是已登记的实例，键为 gRPC 服务名。
+	registered map[string]Instance
 }
 
 // serverCfg 是 app.grpc_servers 配置项。
@@ -160,6 +170,96 @@ func (s *Server) serve(lis net.Listener) {
 	}
 }
 
+// registerInstances 登记全部已挂载的服务。登记按 gRPC 服务名进行，与客户端的
+// 默认查找名一致，因此客户端无需任何额外配置即可发现本服务端。
+func (s *Server) registerInstances(ctx context.Context, addr string, port uint16) error {
+	if s.Registry == nil {
+		return nil
+	}
+	s.mu.Lock()
+	svcs := make([]*Service, len(s.services))
+	copy(svcs, s.services)
+	s.mu.Unlock()
+
+	registered := make(map[string]Instance, len(svcs))
+	for _, svc := range svcs {
+		inst := Instance{
+			Addr:    net.JoinHostPort(addr, strconv.Itoa(int(port))),
+			Healthy: true,
+			Weight:  1.0,
+			Metadata: map[string]string{
+				"server":  s.Name,
+				"service": svc.Name,
+			},
+		}
+		if err := s.Registry.Register(ctx, svc.Name, inst); err != nil {
+			// 登记中途失败时，把已经登记的服务注销掉，避免留下没人认领的实例。
+			for done, doneInst := range registered {
+				if derr := s.Registry.Deregister(ctx, done, doneInst); derr != nil {
+					log.WarnErrF("Cannot deregister the service [{0}] from the registry", derr, done)
+				}
+			}
+			return errs.Wrap(err, "Cannot register the service [{0}] to the registry", svc.Name)
+		}
+		registered[svc.Name] = inst
+	}
+	s.mu.Lock()
+	s.registered = registered
+	s.mu.Unlock()
+	return nil
+}
+
+// deregisterInstances 注销全部已登记的实例。
+func (s *Server) deregisterInstances(ctx context.Context) {
+	s.mu.Lock()
+	registered := s.registered
+	s.registered = nil
+	s.mu.Unlock()
+	if s.Registry == nil {
+		return
+	}
+	for service, inst := range registered {
+		if err := s.Registry.Deregister(ctx, service, inst); err != nil {
+			log.WarnErrF("Cannot deregister the service [{0}] from the registry", err, service)
+		}
+	}
+}
+
+// registryAddress 推导向注册中心登记的 IP。优先用显式配置，其次用监听地址，
+// 监听地址是通配地址时探测本机的出站地址。
+func (s *Server) registryAddress(lis net.Listener) (string, error) {
+	if s.RegistryIP != "" {
+		return s.RegistryIP, nil
+	}
+	host, _, err := net.SplitHostPort(lis.Addr().String())
+	if err != nil {
+		return "", errs.Wrap(err, "Cannot read the listening address [{0}]", lis.Addr())
+	}
+	if host != "" && !net.ParseIP(host).IsUnspecified() {
+		return host, nil
+	}
+	outbound, err := localOutboundIP()
+	if err != nil {
+		return "", err
+	}
+	return outbound, nil
+}
+
+// localOutboundIP 探测本机的出站地址。UDP 连接不会真正发送数据，
+// 只是让内核按路由表选一个源地址。
+func localOutboundIP() (string, error) {
+	conn, err := net.Dial("udp", "8.8.8.8:80")
+	if err != nil {
+		return "", errs.Wrap(err, "Cannot detect the outbound address of this host")
+	}
+	defer conn.Close()
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return "", errs.New("The outbound address of this host is not a UDP address")
+	}
+	return addr.IP.String(), nil
+}
+
 // Start 启动该服务端并阻塞，直到服务端停止。
 func (s *Server) Start() error {
 	// 配置可能在服务端实例创建之后才被加载，因此这里再读一次配置。
@@ -179,11 +279,32 @@ func (s *Server) Start() error {
 	}
 	s.mu.Lock()
 	s.addr = lis.Addr().String()
+	port := s.Port
 	s.mu.Unlock()
 	if addr, ok := lis.Addr().(*net.TCPAddr); ok {
+		port = uint16(addr.Port)
 		s.mu.Lock()
-		s.Port = uint16(addr.Port)
+		s.Port = port
 		s.mu.Unlock()
+	}
+
+	// 登记要在监听成功之后，因为登记需要真实端口。
+	// 没有注册中心时不做登记，行为与接入登记之前完全一致。
+	if s.Registry != nil {
+		registryAddr, err := s.registryAddress(lis)
+		if err != nil {
+			lis.Close()
+			return err
+		}
+		if err := s.registerInstances(context.Background(), registryAddr, port); err != nil {
+			if s.RegistryStrict {
+				// 严格模式下必须先关掉监听器再返回，否则套接字泄漏、端口被占。
+				lis.Close()
+				return err
+			}
+			// 非严格模式下只告警，监听器继续使用，服务照常启动。
+			log.WarnErrF("Cannot register the gRPC server [{0}] to the registry", err, s.Name)
+		}
 	}
 
 	quit := make(chan os.Signal, 1)
@@ -217,6 +338,8 @@ func (s *Server) Stop(ctx context.Context) error {
 	if gs == nil {
 		return nil
 	}
+	// 先注销再停止服务，这样注册中心里不会拿到即将失效的实例。
+	s.deregisterInstances(ctx)
 	done := make(chan struct{})
 	go func() {
 		gs.GracefulStop()
