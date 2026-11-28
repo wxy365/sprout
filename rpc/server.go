@@ -58,6 +58,7 @@ type Server struct {
 	stopped bool
 	// outboundIP 探测本机出站地址的函数，默认用 localOutboundIP。
 	// 留成字段是为了让测试能注入一次失败的探测。
+	// 它在服务端启动之前设定，之后只读；读取时持 s.mu，与本文件其余共享字段一致。
 	outboundIP func() (string, error)
 }
 
@@ -187,10 +188,11 @@ func (s *Server) registerInstances(ctx context.Context, addr string, port uint16
 	copy(svcs, s.services)
 	s.mu.Unlock()
 
+	instanceAddr := net.JoinHostPort(addr, strconv.Itoa(int(port)))
 	registered := make(map[string]Instance, len(svcs))
 	for _, svc := range svcs {
 		inst := Instance{
-			Addr:    net.JoinHostPort(addr, strconv.Itoa(int(port))),
+			Addr:    instanceAddr,
 			Healthy: true,
 			Weight:  1.0,
 			Metadata: map[string]string{
@@ -215,7 +217,7 @@ func (s *Server) registerInstances(ctx context.Context, addr string, port uint16
 	if stopped {
 		// 服务端在登记期间已经停了，把刚登记的实例注销掉，
 		// 否则它们会留在注册中心里，变成没人认领的僵尸实例。
-		log.Info("The gRPC server [{0}] was stopped while registering, the registered instances are deregistered", s.Name)
+		log.Info("The gRPC server [{0}] was stopped while registering, the registered instances [{1}] are deregistered", s.Name, instanceAddr)
 		s.deregisterRegistered(ctx, registered)
 	}
 	return nil
@@ -234,8 +236,8 @@ func (s *Server) deregisterRegistered(ctx context.Context, registered map[string
 }
 
 // registryAddress 推导向注册中心登记的 IP。优先用显式配置，其次用监听地址，
-// 监听地址是通配地址时探测本机的出站地址。探测失败时退回监听地址，
-// 退回的地址仍不可用时返回错误，由调用方按失败策略处理。
+// 监听地址不可用（通配地址或主机名）时探测本机的出站地址。
+// 探测失败就拿不到可登记的地址，直接返回错误，由调用方按失败策略处理。
 func (s *Server) registryAddress(lis net.Listener) (string, error) {
 	if s.RegistryIP != "" {
 		return s.RegistryIP, nil
@@ -247,33 +249,36 @@ func (s *Server) registryAddress(lis net.Listener) (string, error) {
 	if usableRegistryHost(host) {
 		return host, nil
 	}
+	// 监听地址是通配地址或主机名时，客户端拿它连不上服务端，改为探测出站地址。
+	// 探测失败就拿不到可登记的地址，只能返回错误，由调用方 Start() 按
+	// RegistryStrict 策略处理（非严格模式告警继续，严格模式关掉监听器返回错误）。
+	// 这里不退回监听地址：退回去的仍是通配地址或主机名，登记出去客户端连不上。
 	outbound, err := s.probeOutboundIP()
-	if err == nil {
-		return outbound, nil
-	}
-	// 探测出站地址失败时退回监听地址；退回的地址仍是通配地址，就拿不到可登记的地址。
-	if !usableRegistryHost(host) {
+	if err != nil {
 		return "", errs.Wrap(err, "Cannot detect the outbound address of this host to register the gRPC server [{0}] on the address [{1}]", s.Name, lis.Addr())
 	}
-	return host, nil
+	return outbound, nil
 }
 
 // probeOutboundIP 探测本机的出站地址。
 func (s *Server) probeOutboundIP() (string, error) {
-	if s.outboundIP != nil {
-		return s.outboundIP()
+	// 与本文件其余共享字段一致，读取受保护的字段要持锁。
+	// 取出函数指针后立刻放锁，探测本身不持锁。
+	s.mu.Lock()
+	probe := s.outboundIP
+	s.mu.Unlock()
+	if probe != nil {
+		return probe()
 	}
 	return localOutboundIP()
 }
 
 // usableRegistryHost 判断监听地址的主机部分能不能作为登记地址。
-// 通配地址与空地址都不能用，客户端拿到它们连不上服务端。
+// 只有能被解析成合法 IP 的主机部分才可用：通配地址与空地址客户端连不上，
+// 主机名不是 IP，登记出去客户端同样用不了，这三种都要走探测出站地址的分支。
 func usableRegistryHost(host string) bool {
-	if host == "" {
-		return false
-	}
 	ip := net.ParseIP(host)
-	return ip == nil || !ip.IsUnspecified()
+	return ip != nil && !ip.IsUnspecified()
 }
 
 // localOutboundIP 探测本机的出站地址。UDP 连接不会真正发送数据，
