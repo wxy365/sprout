@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wxy365/basal/cfg"
+	"github.com/wxy365/basal/cfg/def"
 	"github.com/wxy365/basal/errs"
 	"github.com/wxy365/basal/log"
 	sp "github.com/wxy365/sprout"
@@ -460,5 +462,143 @@ func TestTheServerDeregistersTheInstancesStoppedWhileRegistering(t *testing.T) {
 	}
 	if names := reg.deregisteredServiceNames(); len(names) != 1 || names[0] != "demo.Greeter" {
 		t.Errorf("the deregistered service names = %v, want [demo.Greeter]", names)
+	}
+}
+
+// TestTheServerReadsTheRegistryFromTheConfiguration 验证配置节能解析出注册中心。
+func TestTheServerReadsTheRegistryFromTheConfiguration(t *testing.T) {
+	c, err := cfg.ParseJsonString(`{
+		"app": {
+			"grpc_servers": [
+				{
+					"name": "grpc",
+					"port": 19090,
+					"registry": {
+						"type": "nacos",
+						"servers": ["127.0.0.1:8848"],
+						"group": "MY_GROUP",
+						"username": "nacos",
+						"password": "nacos",
+						"ip": "10.9.8.7",
+						"heartbeat_interval": 3000,
+						"strict": true
+					}
+				}
+			]
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("parse the configuration: %v", err)
+	}
+	cfgs, err := cfg.GetObj[[]serverCfg](c, "app.grpc_servers")
+	if err != nil {
+		t.Fatalf("GetObj: %v", err)
+	}
+	if len(cfgs) != 1 {
+		t.Fatalf("the servers = %d, want 1", len(cfgs))
+	}
+	rc := cfgs[0].Registry
+	if rc == nil {
+		t.Fatalf("the registry configuration is missing")
+	}
+	if rc.Type != "nacos" {
+		t.Errorf("the type = %q", rc.Type)
+	}
+	if len(rc.Servers) != 1 || rc.Servers[0] != "127.0.0.1:8848" {
+		t.Errorf("the servers = %v", rc.Servers)
+	}
+	if rc.Group != "MY_GROUP" {
+		t.Errorf("the group = %q", rc.Group)
+	}
+	if rc.Username != "nacos" || rc.Password != "nacos" {
+		t.Errorf("the credentials = %q/%q", rc.Username, rc.Password)
+	}
+	if rc.IP != "10.9.8.7" {
+		t.Errorf("the ip = %q", rc.IP)
+	}
+	if rc.HeartbeatInterval != 3000 {
+		t.Errorf("the heartbeat interval = %d", rc.HeartbeatInterval)
+	}
+	if rc.Strict == nil || !*rc.Strict {
+		t.Errorf("the strict flag is not set")
+	}
+}
+
+// TestTheServerAppliesTheRegistryFromTheConfiguration 验证配置里的注册中心真正生效：
+// 服务端实例被补全出注册中心、登记 IP 与严格模式。
+func TestTheServerAppliesTheRegistryFromTheConfiguration(t *testing.T) {
+	// 配置是全局的，先存一份，测试结束后还原，别影响其它测试。
+	saved := def.GetCfg()
+	t.Cleanup(func() { def.SetDefault(saved) })
+	if _, err := def.SetDefaultFromStr(`{
+		"app": {
+			"grpc_servers": [
+				{
+					"name": "grpc",
+					"port": 19091,
+					"registry": {
+						"type": "nacos",
+						"servers": ["127.0.0.1:8848"],
+						"group": "MY_GROUP",
+						"ip": "10.9.8.7",
+						"heartbeat_interval": 3000,
+						"strict": true
+					}
+				}
+			]
+		}
+	}`); err != nil {
+		t.Fatalf("set the configuration: %v", err)
+	}
+
+	srv := &Server{Name: "grpc"}
+	srv.applyConfig()
+	if srv.Registry == nil {
+		t.Fatalf("the registry is not applied")
+	}
+	if srv.RegistryIP != "10.9.8.7" {
+		t.Errorf("the registry ip = %q, want 10.9.8.7", srv.RegistryIP)
+	}
+	if !srv.RegistryStrict {
+		t.Errorf("the registry strict flag is not applied")
+	}
+}
+
+// TestTheServerKeepsTheRegistrySetByTheCode 验证代码里显式设置过的登记字段不被配置覆盖。
+// 登记相关的字段是「代码覆盖配置」，与端口等字段「配置覆盖代码」相反。
+func TestTheServerKeepsTheRegistrySetByTheCode(t *testing.T) {
+	// 配置是全局的，先存一份，测试结束后还原，别影响其它测试。
+	saved := def.GetCfg()
+	t.Cleanup(func() { def.SetDefault(saved) })
+	if _, err := def.SetDefaultFromStr(`{
+		"app": {
+			"grpc_servers": [
+				{
+					"name": "grpc",
+					"registry": {
+						"type": "nacos",
+						"servers": ["127.0.0.1:8848"],
+						"ip": "10.9.8.7",
+						"strict": true
+					}
+				}
+			]
+		}
+	}`); err != nil {
+		t.Fatalf("set the configuration: %v", err)
+	}
+
+	srv := &Server{Name: "grpc", RegistryIP: "192.168.1.2"}
+	srv.applyConfig()
+	// 代码里显式设置的登记 IP 不被配置覆盖。
+	if srv.RegistryIP != "192.168.1.2" {
+		t.Errorf("the registry ip = %q, want 192.168.1.2", srv.RegistryIP)
+	}
+	// 代码里没有设置的字段仍然由配置补全。
+	if srv.Registry == nil {
+		t.Errorf("the registry is not applied")
+	}
+	if !srv.RegistryStrict {
+		t.Errorf("the registry strict flag is not applied")
 	}
 }

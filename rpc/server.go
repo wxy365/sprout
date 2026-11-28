@@ -64,12 +64,35 @@ type Server struct {
 
 // serverCfg 是 app.grpc_servers 配置项。
 type serverCfg struct {
-	Name            string `map:"name"`
-	Port            uint16 `map:"port"`
-	CertFile        string `map:"cert_file"`
-	KeyFile         string `map:"key_file"`
-	Debug           *bool  `map:"debug"`
-	ShutdownTimeout uint64 `map:"shutdown_timeout"`
+	Name            string       `map:"name"`
+	Port            uint16       `map:"port"`
+	CertFile        string       `map:"cert_file"`
+	KeyFile         string       `map:"key_file"`
+	Debug           *bool        `map:"debug"`
+	ShutdownTimeout uint64       `map:"shutdown_timeout"`
+	Registry        *registryCfg `map:"registry"`
+}
+
+// registryCfg 是注册中心的配置。缺省时服务端不向任何注册中心登记自己。
+type registryCfg struct {
+	// Type 是注册中心类型，目前只有 nacos。
+	Type string `map:"type"`
+	// Servers 是注册中心地址列表。
+	Servers []string `map:"servers"`
+	// Namespace 是命名空间 ID。
+	Namespace string `map:"namespace"`
+	// Group 是服务分组，默认 DEFAULT_GROUP。
+	Group string `map:"group"`
+	// Username 是登录用户名，为空时不登录。
+	Username string `map:"username"`
+	// Password 是登录密码。
+	Password string `map:"password"`
+	// IP 是登记用的 IP，为空时从监听地址推导。
+	IP string `map:"ip"`
+	// HeartbeatInterval 是心跳间隔，单位毫秒，默认 5000。
+	HeartbeatInterval uint64 `map:"heartbeat_interval"`
+	// Strict 为 true 时登记失败即启动失败，默认 false。
+	Strict *bool `map:"strict"`
 }
 
 // NewServer 创建一个 gRPC 服务端实例，并从 app.grpc_servers 配置补全同名项。
@@ -107,25 +130,61 @@ func (s *Server) applyConfig() {
 	if err != nil {
 		return
 	}
-	for _, c := range cfgs {
-		if c.Name != s.Name {
+	for _, scfg := range cfgs {
+		if scfg.Name != s.Name {
 			continue
 		}
-		if c.Port > 0 {
-			s.Port = c.Port
+		if scfg.Port > 0 {
+			s.Port = scfg.Port
 		}
-		if c.CertFile != "" {
-			s.CertFile = c.CertFile
+		if scfg.CertFile != "" {
+			s.CertFile = scfg.CertFile
 		}
-		if c.KeyFile != "" {
-			s.KeyFile = c.KeyFile
+		if scfg.KeyFile != "" {
+			s.KeyFile = scfg.KeyFile
 		}
-		if c.Debug != nil {
-			s.Debug = *c.Debug
+		if scfg.Debug != nil {
+			s.Debug = *scfg.Debug
 		}
-		if c.ShutdownTimeout > 0 {
-			s.ShutdownTimeout = time.Millisecond * time.Duration(c.ShutdownTimeout)
+		if scfg.ShutdownTimeout > 0 {
+			s.ShutdownTimeout = time.Millisecond * time.Duration(scfg.ShutdownTimeout)
 		}
+		// 登记相关的字段是「代码覆盖配置」，与上面的端口等字段「配置覆盖代码」相反。
+		// 这是设计规格第 5.4 节的约定：登记行为的决策方是应用代码，
+		// 代码里显式设置过的字段不被配置覆盖。
+		if scfg.Registry != nil && s.Registry == nil {
+			reg, err := newRegistryFromConfig(*scfg.Registry)
+			if err != nil {
+				// 注册中心配置有问题不该让整个应用起不来：只告警，服务照常启动。
+				log.WarnErrF("Cannot create the registry of the gRPC server [{0}]", err, s.Name)
+			} else {
+				s.Registry = reg
+			}
+		}
+		if scfg.Registry != nil && scfg.Registry.IP != "" && s.RegistryIP == "" {
+			s.RegistryIP = scfg.Registry.IP
+		}
+		if scfg.Registry != nil && scfg.Registry.Strict != nil && !s.RegistryStrict {
+			s.RegistryStrict = *scfg.Registry.Strict
+		}
+	}
+}
+
+// newRegistryFromConfig 按配置创建注册中心。
+func newRegistryFromConfig(cfg registryCfg) (Registry, error) {
+	switch cfg.Type {
+	case "", "nacos":
+		nacos := NacosConfig{
+			Servers:           cfg.Servers,
+			Namespace:         cfg.Namespace,
+			Group:             cfg.Group,
+			Username:          cfg.Username,
+			Password:          cfg.Password,
+			HeartbeatInterval: time.Duration(cfg.HeartbeatInterval) * time.Millisecond,
+		}
+		return newNacosRegistry(nacos)
+	default:
+		return nil, errs.New("The registry type [{0}] is not supported", cfg.Type)
 	}
 }
 
@@ -237,7 +296,9 @@ func (s *Server) deregisterRegistered(ctx context.Context, registered map[string
 
 // registryAddress 推导向注册中心登记的 IP。优先用显式配置，其次用监听地址，
 // 监听地址不可用（通配地址或主机名）时探测本机的出站地址。
-// 探测失败就拿不到可登记的地址，直接返回错误，由调用方按失败策略处理。
+// 探测失败，或者探测出来的地址同样不可用，都拿不到可登记的地址，
+// 直接返回错误，由调用方按失败策略处理。
+// 显式配置的 IP 不做可用性校验：规格第 5.2 节规定显式值由用户负责。
 func (s *Server) registryAddress(lis net.Listener) (string, error) {
 	if s.RegistryIP != "" {
 		return s.RegistryIP, nil
@@ -256,6 +317,14 @@ func (s *Server) registryAddress(lis net.Listener) (string, error) {
 	outbound, err := s.probeOutboundIP()
 	if err != nil {
 		return "", errs.Wrap(err, "Cannot detect the outbound address of this host to register the gRPC server [{0}] on the address [{1}]", s.Name, lis.Addr())
+	}
+	// 探测出来的地址也要过一遍可用性校验：某些路由与接口配置下探测会得到
+	// 0.0.0.0 之类的通配地址、空地址或者根本解析不出来的字符串，
+	// 那样登记出去客户端根本连不上，而注册中心里还看不出明显的错误值。
+	// 这种情况当作拿不到可登记的地址，返回带上下文的错误。
+	if !usableRegistryHost(outbound) {
+		cause := errs.New("The detected outbound address [{0}] is not a usable address", outbound)
+		return "", errs.Wrap(cause, "Cannot detect the outbound address of this host to register the gRPC server [{0}] on the address [{1}]", s.Name, lis.Addr())
 	}
 	return outbound, nil
 }

@@ -31,6 +31,12 @@ func wildLisOf(t *testing.T) net.Listener {
 
 // namedListener 包装真实的监听器，只把它对外报告的地址换成指定的主机名。
 // 底层仍然是真实的 TCP 监听器，传输层没有被 mock。
+//
+// 约束：这个桩只保证 Addr().String() 可用，不保证 Addr() 的返回值能类型断言成
+// *net.TCPAddr——它返回的是 namedAddr，不是 TCP 地址。因此调用方不能对它做
+// 裸的类型断言（lis.Addr().(*net.TCPAddr) 会 panic），只能走逗号 ok 的形式。
+// 如果将来 registryAddress 需要结构化地址（例如独立的端口号或 IP 类型），
+// 应另开一个接缝，而不是在 Addr() 上做类型断言。
 type namedListener struct {
 	net.Listener
 	addr net.Addr
@@ -190,6 +196,73 @@ func TestTheRegistryAddressFailsWhenTheProbeFails(t *testing.T) {
 	}
 	if !strings.Contains(e.Message, lis.Addr().String()) {
 		t.Errorf("the message %q should mention the listening address %q", e.Message, lis.Addr())
+	}
+}
+
+// TestTheRegistryAddressFailsWhenTheProbeFailsForTheHostname 验证监听地址是主机名
+// 且探测失败时返回错误，而不是把主机名当成登记地址交出去。
+// 这是「探测失败就拿不到可登记的地址」这条契约在主机名场景下的表现。
+func TestTheRegistryAddressFailsWhenTheProbeFailsForTheHostname(t *testing.T) {
+	lis := lisOf(t)
+	defer lis.Close()
+	named := &namedListener{Listener: lis, addr: namedAddr{Addr: lis.Addr(), host: "myhost"}}
+	srv := &Server{Name: "test"}
+	srv.outboundIP = func() (string, error) {
+		return "", errors.New("there is no outbound route")
+	}
+	got, err := srv.registryAddress(named)
+	if err == nil {
+		t.Fatalf("the address = %q, want an error", got)
+	}
+	// 拿不到地址时不能把主机名退回去交给调用方。
+	if got != "" {
+		t.Errorf("the address = %q, want an empty address", got)
+	}
+	var e *errs.Err
+	if !errors.As(err, &e) {
+		t.Fatalf("the error should be classified as an *errs.Err: %v", err)
+	}
+	// 错误要带上服务名与监听地址，排查时才知道是哪个服务端。
+	if !strings.Contains(e.Message, "[test]") {
+		t.Errorf("the message %q should mention the server name", e.Message)
+	}
+	if !strings.Contains(e.Message, named.Addr().String()) {
+		t.Errorf("the message %q should mention the listening address %q", e.Message, named.Addr())
+	}
+}
+
+// TestTheRegistryAddressRejectsTheUnusableOutboundAddress 验证探测出来的地址不可用时
+// 返回错误，而不是把不可用的地址登记出去。某些路由与接口配置下探测会得到
+// 0.0.0.0 之类的通配地址或空地址。
+func TestTheRegistryAddressRejectsTheUnusableOutboundAddress(t *testing.T) {
+	cases := []struct {
+		name     string
+		outbound string
+	}{
+		{"the wildcard address", "0.0.0.0"},
+		{"the empty address", ""},
+		{"the hostname", "myhost"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			lis := wildLisOf(t)
+			defer lis.Close()
+			srv := &Server{Name: "test"}
+			srv.outboundIP = func() (string, error) {
+				return c.outbound, nil
+			}
+			got, err := srv.registryAddress(lis)
+			if err == nil {
+				t.Fatalf("the address = %q, want an error", got)
+			}
+			if got != "" {
+				t.Errorf("the address = %q, want an empty address", got)
+			}
+			var e *errs.Err
+			if !errors.As(err, &e) {
+				t.Fatalf("the error should be classified as an *errs.Err: %v", err)
+			}
+		})
 	}
 }
 
