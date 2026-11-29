@@ -155,7 +155,7 @@ type Server struct {
 
 配置节里的 `heartbeat_interval` 与 `NacosConfig.Interval` 是两回事：后者是**客户端**
 轮询实例列表的间隔，默认 5 秒；前者是**服务端**维持实例存活的心跳间隔，默认同样是
-5 ���秒。两者分别作用于同一个结构体的不同用途，实现时以独立字段承载，不复用。
+5 秒。两者分别作用于同一个结构体的不同用途，实现时以独立字段承载，不复用。
 
 ### 5.4 代码与配置的优先级
 
@@ -174,13 +174,20 @@ type Server struct {
 srv := sproutrpc.NewServer("grpc")
 srv.Port = 9090
 // 显式指定注册中心时覆盖配置节
-srv.Registry = sproutrpc.NewNacosRegistry(sproutrpc.NacosConfig{
+reg, err := sproutrpc.NewNacosRegistry(sproutrpc.NacosConfig{
     Servers: []string{"127.0.0.1:8848"},
     Group:   "DEFAULT_GROUP",
 })
+if err != nil {
+    return err
+}
+srv.Registry = reg
 srv.RegistryStrict = true
 app := &sprout.App[*appCtx]{Name: "demo", Runners: []sprout.Runner{srv}}
 ```
+
+`NewNacosRegistry` 返回 `(Registry, error)` 两个值：注册中心配置有问题时
+（例如没有配置服务端地址）它返回错误，不能直接赋给 `srv.Registry`。
 
 ---
 
@@ -228,7 +235,16 @@ app := &sprout.App[*appCtx]{Name: "demo", Runners: []sprout.Runner{srv}}
 服务端从未成功启动过（底层 grpc 服务端尚未创建）时，不会存在已登记的实例，
 此时直接返回，不做注销。
 
-`Stop` 被信号处理器与 `App` 的关闭流程调用，两个路径都会经过注销。
+`Stop` 由 gRPC 服务端**自己的信号处理器**调用：`App` 不替组件调用 `Stop`，
+只负责**等**。
+
+`App.Run()` 在前台组件返回后会等待其余 runner 结束（有上限，默认 30 秒），
+因此 gRPC 服务端的注销与优雅停止能够走完，进程不会在注销往返途中退出。
+等待是硬上限：某个组件异常不返回或永远不返回时，进程退出不会被无限期挂住。
+没有 runner 的纯 HTTP 应用不做任何等待，退出行为与接入登记之前完全一致。
+
+HTTP 服务端的 `start()` 不等 `Shutdown` 收尾，因此这条等待保证的是
+**gRPC 服务端的注销**能够完成，不保证 HTTP 服务端的优雅停机已经结束。
 
 ### 7.3 登记失败
 
@@ -250,8 +266,12 @@ app := &sprout.App[*appCtx]{Name: "demo", Runners: []sprout.Runner{srv}}
 ### 8.1 复用的部分
 
 `nacosRegistry` 已经实现了访问令牌的管理（`accessToken` 方法）：首次使用或令牌
-过期时调用 `/nacos/v1/auth/login`，并在过期前一分��重新登录。登记与注销直接复用
+过期时调用 `/nacos/v1/auth/login`，并在过期前一分钟重新登录。登记与注销直接复用
 这套逻辑，因此鉴权开启与关闭两种模式共用同一份代码路径。
+
+刷新时刻取「过期前 60 秒」与「过期前一半」中较早的那个：令牌的有效期短于
+60 秒时，提前 60 秒刷新等于每次请求都重新登录，令牌在有效期内一次也用不上，
+白白多出一倍的请求。
 
 ### 8.2 登记
 
@@ -294,16 +314,22 @@ PUT /nacos/v1/ns/instance/beat
 心跳 JSON 形如：
 
 ```json
-{"serviceName":"demo.Greeter","ip":"127.0.0.1","port":9090,
+{"serviceName":"demo.Greeter","ip":"127.0.0.1","port":"9090",
  "cluster":"DEFAULT","weight":1.0,"metadata":{},"scheduled":true}
 ```
+
+`port` 是**字符串**：Nacos 的心跳体里端口以字符串承载，实现与真实 Nacos
+的交互实测通过。
 
 心跳由注册中心适配器内部承担，而不是由 `Server` 统一驱动。理由是心跳是注册中心
 协议的一部分（Nacos 有，别的注册中心未必有），放在适配器内部可以让 `Server` 与
 具体注册中心解耦。`Registry` 接口因此不需要额外的 `KeepAlive` 方法。
 
-心跳失败时记录 `log.Warn` 并继续重试。连续失败达到阈值（3 次）时升级为
-`log.Error`，但服务端**不主动注销自己**——注册中心的超时摘除机制才是实例存活的
+心跳失败时记录 `log.Warn` 并继续重试。连续失败达到阈值（3 次）时升级为一条
+`log.Error`，说明失败已经升级；**升级只做一次**，之后的连续失败降级为
+`log.Debug`，直到成功一次后重置计数。注册中心长时间不可达时，每次失败都打
+`log.Error` 会变成每 5 秒一条的持续噪音，把真正的新问题淹没掉。
+但服务端**不主动注销自己**——注册中心的超时摘除机制才是实例存活的
 权威依据，服务端单方面摘除会在注册中心短暂不可达时造成不必要的服务下线。
 
 ### 8.4 注销
@@ -351,13 +377,19 @@ type registeredInstance struct {
 |---|---|
 | 登记失败（非严格模式） | `log.Warn`，服务端继续启动 |
 | 登记失败（严格模式） | `Start()` 返回 `errs` 错误，服务端不启动 |
-| 心跳失败 | `log.Warn`；连续 3 次失败升级为 `log.Error`，继续重试 |
+| 心跳失败 | `log.Warn`；连续 3 次失败升级为一条 `log.Error`，之后的连续失败降级为 `log.Debug`，继续重试 |
 | 注销失败 | `log.Warn`，进程即将退出，不重试 |
 | 探测出站 IP 失败（或探测结果不可用） | 拿不到可登记的地址，登记失败（按失败策略处理） |
 | 注册中心不可达 | 表现为登记失败或心跳失败，走上面的路径 |
 
 日志统一用 `github.com/wxy365/basal/log`，不引入第二套日志库。日志里带上服务名、
 注册中心地址与实例地址，便于排查。
+
+登记成功时打一条 `log.Info`，带上 gRPC 服务名、服务端名与实例地址，
+运维从应用日志就能确认「登记了哪个服务、什么地址」，不必反过来查注册中心的
+控制台。服务端这一层拿不到注册中心地址（注册中心封装在适配器内部），
+它由状态码类的错误信息覆盖：Nacos 返回任何非 200 时，错误里带上注册中心的
+host 与请求路径，多集群或 `servers` 配错时能判断打到了哪一个 Nacos。
 
 ---
 

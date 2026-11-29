@@ -19,8 +19,8 @@ import (
 
 // NacosConfig 是 Nacos 注册中心的配置。
 //
-// The exported alias NacosConfig is declared in api.go, which collects the
-// public API surface of the package.
+// 该类型直接声明在本文件里，api.go 只汇总它的用法
+// （WithNacos、NewNacosRegistry），不再导出一次别名。
 type NacosConfig struct {
 	// Servers 是 Nacos 服务端地址列表，例如 "127.0.0.1:8848"。
 	Servers []string
@@ -204,6 +204,10 @@ func (r *nacosRegistry) heartbeat(ctx context.Context, service string, instance 
 	ticker := time.NewTicker(r.cfg.HeartbeatInterval)
 	defer ticker.Stop()
 	failures := 0
+	// escalated 表示失败计数已经达到阈值并升级过一次。
+	// 升级只做一次：注册中心长时间不可达时，每次失败都打 Error 会变成
+	// 每隔一个心跳周期一条的持续噪音。
+	escalated := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -217,7 +221,9 @@ func (r *nacosRegistry) heartbeat(ctx context.Context, service string, instance 
 		}
 		beatErr := r.beat(ctx, service, host, port, instance)
 		if beatErr == nil {
+			// 成功一次就重置计数，下一轮连续失败会重新走升级流程。
 			failures = 0
+			escalated = false
 			continue
 		}
 		if errors.Is(beatErr, context.Canceled) {
@@ -225,10 +231,18 @@ func (r *nacosRegistry) heartbeat(ctx context.Context, service string, instance 
 			return
 		}
 		failures++
-		if failures >= 3 {
-			log.ErrorErrF("Cannot keep the instance [{0}] of the service [{1}] alive", beatErr, instance.Addr, service)
-		} else {
+		switch {
+		case failures < 3:
 			log.WarnErrF("Cannot keep the instance [{0}] of the service [{1}] alive", beatErr, instance.Addr, service)
+		case !escalated:
+			// 达到阈值，升级为一条 Error，说明失败已经升级过。
+			log.ErrorErrF("Cannot keep the instance [{0}] of the service [{1}] alive, the heart beat failures are escalated", beatErr, instance.Addr, service)
+			escalated = true
+		default:
+			// 已经升级过了，之后的连续失败降级为调试日志。
+			// 降级而不是告警：故障本身已经由上面那条 Error 说过一次，
+			// 反复告警只会把真正的新问题淹没在噪音里。
+			log.DebugErrF("Cannot keep the instance [{0}] of the service [{1}] alive", beatErr, instance.Addr, service)
 		}
 	}
 }
@@ -384,10 +398,20 @@ func (r *nacosRegistry) accessToken(ctx context.Context) (string, error) {
 	if ttl <= 0 {
 		ttl = 18000
 	}
+	// 提前刷新，避免令牌在请求途中过期。刷新时刻取「过期前 60 秒」与
+	// 「过期前一半」中较早的那个：令牌的有效期短于 60 秒时，提前 60 秒
+	// 刷新等于每次请求都重新登录，令牌在有效期内一次也用不上，
+	// 白白多出一倍的请求。
+	refresh := int64(60)
+	if ttl/2 < refresh {
+		refresh = ttl / 2
+	}
+	if refresh < 1 {
+		refresh = 1
+	}
 	r.mu.Lock()
 	r.token = resp.AccessToken
-	// 提前一分钟刷新，避免令牌在请求途中过期。
-	r.tokenExpiry = time.Now().Add(time.Duration(ttl-60) * time.Second)
+	r.tokenExpiry = time.Now().Add(time.Duration(ttl-refresh) * time.Second)
 	r.mu.Unlock()
 	return resp.AccessToken, nil
 }
@@ -428,7 +452,11 @@ func (r *nacosRegistry) do(req *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, errs.New("The Nacos request [{0}] failed with the status [{1}]", req.URL.Path, resp.StatusCode)
+		// 错误里带上注册中心地址：多集群或 servers 配错时，只看路径无从
+		// 判断打到了哪一个 Nacos。传输层错误（*url.Error）本来就带完整
+		// URL，不用动。
+		return nil, errs.New("The Nacos request [{0}] failed with the status [{1}]",
+			req.URL.Host+req.URL.Path, resp.StatusCode)
 	}
 	return body, nil
 }

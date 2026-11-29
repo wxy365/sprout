@@ -191,6 +191,7 @@ func TestMountReportsTheMissingServer(t *testing.T) {
 
 // TestTheServerRegistersTheMountedServices 验证服务端启动时登记已挂载的服务。
 func TestTheServerRegistersTheMountedServices(t *testing.T) {
+	skipWithoutOutboundAddress(t)
 	reg := &fakeRegistry{ch: make(chan []Instance, 1)}
 	srv := &Server{Name: "test", ShutdownTimeout: 2 * time.Second, Registry: reg}
 	srv.addService(helloService())
@@ -223,6 +224,7 @@ func TestTheServerRegistersTheMountedServices(t *testing.T) {
 
 // TestTheServerDeregistersOnStop 验证服务端停止时注销已登记的实例。
 func TestTheServerDeregistersOnStop(t *testing.T) {
+	skipWithoutOutboundAddress(t)
 	reg := &fakeRegistry{ch: make(chan []Instance, 1)}
 	srv := &Server{Name: "test", ShutdownTimeout: 2 * time.Second, Registry: reg}
 	srv.addService(helloService())
@@ -242,6 +244,7 @@ func TestTheServerDeregistersOnStop(t *testing.T) {
 
 // TestTheServerFailsToStartWhenTheRegistrationFails 验证严格模式下登记失败会阻止启动。
 func TestTheServerFailsToStartWhenTheRegistrationFails(t *testing.T) {
+	skipWithoutOutboundAddress(t)
 	reg := &fakeRegistry{ch: make(chan []Instance, 1), registerErr: errors.New("the registry is down")}
 	srv := &Server{Name: "test", ShutdownTimeout: 2 * time.Second, Registry: reg, RegistryStrict: true}
 	srv.addService(helloService())
@@ -294,6 +297,23 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("the condition was not met in time")
+}
+
+// skipWithoutOutboundAddress 在本机探测不到可用的出站地址时跳过测试。
+//
+// 服务端监听通配地址时，登记地址靠探测本机出站地址得到。受限网络或 CI
+// 环境里探测会失败，登记随之失败，那是环境原因而不是代码的问题，
+// 因此跳过而不是让测试失败。
+// 只跳过「探测出站地址」这一个原因：登记本身的失败不在此列。
+func skipWithoutOutboundAddress(t *testing.T) {
+	t.Helper()
+	outbound, err := localOutboundIP()
+	if err != nil {
+		t.Skipf("the outbound address cannot be detected on this host: %v", err)
+	}
+	if !usableProbedRegistryHost(outbound) {
+		t.Skipf("the detected outbound address [%s] is not usable on this host", outbound)
+	}
 }
 
 // waitForServerAddr 等待服务端开始监听，返回本机可直接访问的地址。
@@ -433,6 +453,7 @@ func TestTheServerDoesNotProbeTheOutboundAddressWithoutARegistry(t *testing.T) {
 // TestTheServerDeregistersTheInstancesStoppedWhileRegistering 验证在登记进行中停止
 // 服务端时，刚登记的实例也会被注销，不会留在注册中心里变成僵尸实例。
 func TestTheServerDeregistersTheInstancesStoppedWhileRegistering(t *testing.T) {
+	skipWithoutOutboundAddress(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	reg := &fakeRegistry{ch: make(chan []Instance, 1)}
@@ -465,6 +486,45 @@ func TestTheServerDeregistersTheInstancesStoppedWhileRegistering(t *testing.T) {
 	}
 	if names := reg.deregisteredServiceNames(); len(names) != 1 || names[0] != "demo.Greeter" {
 		t.Errorf("the deregistered service names = %v, want [demo.Greeter]", names)
+	}
+}
+
+// TestTheServerDeregistersTheRegisteredServicesWhenTheRegistrationFails 验证登记
+// 中途失败时，把已经登记的服务注销掉，注册中心里不会留下没人认领的实例。
+// 登记是按服务逐个进行的：第一个成功、第二个失败时，第一个必须被注销。
+func TestTheServerDeregistersTheRegisteredServicesWhenTheRegistrationFails(t *testing.T) {
+	// 登记失败会打一条告警，测试期间把日志级别调到 ERROR，保持输出干净。
+	silenceWarnings(t)
+	reg := &fakeRegistry{
+		ch: make(chan []Instance, 1),
+		registerErrFor: map[string]error{
+			"demo.Second": errors.New("the registry refused the second service"),
+		},
+	}
+	srv := &Server{Name: "test", ShutdownTimeout: 2 * time.Second, Registry: reg, RegistryIP: "10.9.8.7"}
+	srv.addService(helloService())
+	srv.addService(&Service{
+		Name: "demo.Second",
+		Methods: []Method{
+			unary("Hello", func(ctx *Context, in *svcHelloReq) (*svcHelloResp, error) {
+				return &svcHelloResp{Greeting: "hello " + in.Name}, nil
+			}),
+		},
+	})
+	go srv.Start()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Stop(ctx)
+	})
+	// 第一个服务登记成功，第二个失败，第一个必须被注销。
+	waitFor(t, func() bool { return len(reg.deregisteredServiceNames()) == 1 })
+	if names := reg.deregisteredServiceNames(); names[0] != "demo.Greeter" {
+		t.Errorf("the deregistered service names = %v, want [demo.Greeter]", names)
+	}
+	// 失败的那个服务没有登记成功，不该出现在注销列表里。
+	if names := reg.deregisteredServiceNames(); len(names) != 1 {
+		t.Errorf("the deregistered service names = %v, want only the registered one", names)
 	}
 }
 

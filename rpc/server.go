@@ -287,6 +287,10 @@ func (s *Server) registerInstances(ctx context.Context, addr string, port uint16
 			s.deregisterRegistered(ctx, registered)
 			return errs.Wrap(err, "Cannot register the service [{0}] [{1}] to the registry", svc.Name, inst.Addr)
 		}
+		// 登记成功后打一条日志，运维从应用日志就能确认登记了哪个服务、
+		// 登记到哪个地址，不必反过来查注册中心的控制台。
+		log.Info("The service [{0}] of the gRPC server [{1}] is registered to the registry with the address [{2}]",
+			svc.Name, s.Name, instanceAddr)
 		registered[svc.Name] = inst
 	}
 

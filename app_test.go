@@ -1,8 +1,13 @@
 package sprout
 
 import (
+	"context"
+	"log/slog"
 	"net/http"
 	"testing"
+	"time"
+
+	"github.com/wxy365/basal/log"
 )
 
 // appContext is the application context used by the app tests. The "cfg" tags
@@ -223,5 +228,90 @@ func TestAppInitFromConfig(t *testing.T) {
 	}
 	if svr.ShutdownTimeout.Milliseconds() != 5000 {
 		t.Errorf("the shutdown timeout = %d ms, want %d", svr.ShutdownTimeout.Milliseconds(), 5000)
+	}
+}
+
+// fakeRunner 是一个可控的运行组件，用来验证应用的退出流程。
+type fakeRunner struct {
+	// start 是组件的启动逻辑，它返回即代表组件结束。
+	start func() error
+}
+
+// Start 启动组件。
+func (r *fakeRunner) Start() error {
+	return r.start()
+}
+
+// Stop 停止组件。
+func (r *fakeRunner) Stop(ctx context.Context) error {
+	return nil
+}
+
+// TestTheAppWaitsForTheRunners 验证前台组件返回后，应用会等待后台的 runner
+// 结束。这条等待是注销能够完成的前提：进程不能在注销往返途中退出。
+func TestTheAppWaitsForTheRunners(t *testing.T) {
+	restoreDefaultConfig(t, appTestConfig)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	// 第一个 runner 是前台组件，它立即返回。
+	foreground := &fakeRunner{start: func() error { return nil }}
+	// 第二个 runner 在后台运行，一直阻塞到被放行。
+	background := &fakeRunner{start: func() error {
+		close(started)
+		<-release
+		return nil
+	}}
+	app := &App[*appContext]{Context: &appContext{}, Runners: []runner{foreground, background}}
+	returned := make(chan struct{})
+	go func() {
+		app.Run()
+		close(returned)
+	}()
+	<-started
+	// 前台组件已经返回，应用必须还在等后台 runner。
+	select {
+	case <-returned:
+		t.Fatal("the application returned before the background runner stopped")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the application did not return after the background runner stopped")
+	}
+}
+
+// TestTheWaitForRunnersIsBounded 验证等待是有界的：永远不返回的 runner
+// 不会把应用退出无限期挂住。
+func TestTheWaitForRunnersIsBounded(t *testing.T) {
+	// 等待超时会打一条告警，测试期间把日志级别调到 ERROR，保持输出干净。
+	level := log.Level()
+	log.SetLevel(slog.LevelError)
+	t.Cleanup(func() {
+		log.SetLevel(level)
+	})
+
+	done := make(chan struct{})
+	defer close(done)
+	start := time.Now()
+	if waitForRunners([]chan struct{}{done}, 100*time.Millisecond) {
+		t.Fatal("the wait should be over when the runner does not stop")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("the wait took %v, want it bounded by the timeout", elapsed)
+	}
+}
+
+// TestTheWaitForRunnersDoesNothingWithoutRunners 验证没有 runner 时不做等待，
+// 纯 HTTP 应用的退出行为与之前完全一致。
+func TestTheWaitForRunnersDoesNothingWithoutRunners(t *testing.T) {
+	start := time.Now()
+	if !waitForRunners(nil, shutdownWaitTimeout) {
+		t.Fatal("the wait should succeed when there is no runner")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("the wait took %v, want it to return at once", elapsed)
 	}
 }

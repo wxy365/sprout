@@ -59,6 +59,14 @@ type runner interface {
 	Stop(ctx context.Context) error
 }
 
+// shutdownWaitTimeout 是前台组件返回后，等待其余组件结束的上限。
+//
+// 取 30 秒的理由：gRPC 服务端的 Stop() 先注销再优雅停止，两步各受一次
+// ShutdownTimeout 约束（默认 10 秒），最坏情况约 20 秒，30 秒留出余量，
+// 让注销请求能够走完。它同时是硬上限：某个组件异常不返回或永远不返回时，
+// 进程退出不会被无限期挂住。
+const shutdownWaitTimeout = 30 * time.Second
+
 func (a *app[C]) Run() {
 	a.once.Do(func() {
 		fmt.Print(`
@@ -80,21 +88,63 @@ func (a *app[C]) Run() {
 		for _, r := range a.Runners {
 			starts = append(starts, r.Start)
 		}
+		// runners 收集后台 runner 的结束信号。只有 runner 需要被等待：
+		// HTTP 服务端的 start() 本身不等 Shutdown 收尾，等它结束没有意义，
+		// 没有 runner 的纯 HTTP 应用因此不会多出任何等待。
+		runners := make([]chan struct{}, 0, len(a.Runners))
 		for i := len(starts); i > 0; i-- {
 			start := starts[i-1]
-			if i > 1 {
+			if i == 1 {
+				// 前台组件。它的返回意味着应用开始退出。
+				if err := start(); err != nil {
+					log.ErrorErr(err)
+				}
+				continue
+			}
+			if i-1 < len(a.Servers) {
 				go func() {
 					if err := start(); err != nil {
 						log.ErrorErr(err)
 					}
 				}()
-			} else {
+				continue
+			}
+			done := make(chan struct{})
+			runners = append(runners, done)
+			go func() {
+				defer close(done)
 				if err := start(); err != nil {
 					log.ErrorErr(err)
 				}
-			}
+			}()
 		}
+		// 前台组件返回后等待后台 runner 结束。各组件仍然由自己的信号处理器
+		// 调用 Stop()，应用只负责等，不替它们停止。gRPC 服务端在 Stop() 里
+		// 先注销再优雅停止，因此这一步等到的就是注销与停止都已完成。
+		waitForRunners(runners, shutdownWaitTimeout)
 	})
+}
+
+// waitForRunners 等待给出的 runner 全部结束，最长等待 timeout。
+// 它返回 true 表示全部结束，返回 false 表示等待超时。
+func waitForRunners(dones []chan struct{}, timeout time.Duration) bool {
+	if len(dones) == 0 {
+		// 没有 runner 时不做等待，纯 HTTP 应用的退出行为与之前完全一致。
+		return true
+	}
+	// 一个定时器管住全部 runner：等待的总时长是 timeout，而不是每个
+	// runner 各等一次 timeout。
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for _, done := range dones {
+		select {
+		case <-done:
+		case <-timer.C:
+			log.Warn("The application is still waiting for the background components to stop after {0}, the wait is over", timeout)
+			return false
+		}
+	}
+	return true
 }
 
 func (a *app[C]) init() {

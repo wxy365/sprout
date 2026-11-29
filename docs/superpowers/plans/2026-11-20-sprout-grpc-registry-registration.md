@@ -27,12 +27,14 @@
 | 文件 | 职责 |
 |---|---|
 | `rpc/resolver.go` | 修改：`Registry` 接口增加 `Register` / `Deregister` |
-| `rpc/registry.go` | 新建：登记地址推导（显式 IP → 监听地址 → 出站 IP 探测） |
-| `rpc/server.go` | 修改：`Server` 新增三个字段；`Start()` 登记、`Stop()` 注销；`serverCfg` 新增 `registry` 子节 |
+| `rpc/resolver_test.go` | 修改：`Registry` 契约（登记与注销）的测试 |
+| `rpc/server.go` | 修改：`Server` 新增三个字段；`Start()` 登记、`Stop()` 注销；`serverCfg` 新增 `registry` 子节；**登记地址推导**（显式 IP → 监听地址 → 出站 IP 探测）实现在本文件，没有新建 `rpc/registry.go` |
+| `rpc/server_test.go` | 修改：新增服务端登记生命周期、失败策略、配置节的测试 |
 | `rpc/nacos.go` | 修改：`nacosRegistry` 实现 `Register` / `Deregister`、心跳 goroutine、已登记实例状态 |
 | `rpc/nacos_test.go` | 修改：`fakeRegistry` 补齐新方法；新增登记、注销、心跳的 HTTP 级测试 |
-| `rpc/server_test.go` | 修改：新增服务端登记生命周期、失败策略、配置节的测试 |
-| `rpc/registry_test.go` | 新建：登记地址推导的测试 |
+| `rpc/registry_test.go` | 新建：登记地址推导的测试（被测代码在 `rpc/server.go`） |
+| `app.go` | 修改：`App.Run()` 在前台组件返回后有界地等待 runner 结束，让注销能够完成 |
+| `app_test.go` | 修改：新增应用退出流程的测试 |
 | `docs/superpowers/specs/2026-11-20-sprout-grpc-registry-registration-design.md` | 已存在：设计规格 |
 
 ---

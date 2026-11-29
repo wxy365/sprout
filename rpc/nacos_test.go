@@ -3,6 +3,8 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -178,6 +180,10 @@ type fakeRegistry struct {
 	deregistered []registration
 	// registerErr 是登记时返回的错误。
 	registerErr error
+	// registerErrFor 是按服务名指定的登记错误，键为服务名。
+	// 它让「第一个服务成功、第二个失败」这条回滚路径能够被测到：
+	// registerErr 会让所有登记都失败，回滚路径根本走不到。
+	registerErrFor map[string]error
 	// registerHook 在登记时被调用，用来把测试的时序固定住。
 	registerHook func(service string)
 }
@@ -195,6 +201,9 @@ func (r *fakeRegistry) Register(ctx context.Context, service string, instance In
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err, ok := r.registerErrFor[service]; ok {
+		return err
+	}
 	if r.registerErr != nil {
 		return r.registerErr
 	}
@@ -639,4 +648,114 @@ func parseNacosMetadata(metadata string) (map[string]string, error) {
 		parsed[kv[0]] = kv[1]
 	}
 	return parsed, nil
+}
+
+// TestNacosRegistryReportsTheRegistryAddressOnTheStatusError 验证状态码类的错误
+// 带上注册中心地址。多集群或 servers 配错时，只看路径无从判断打到了哪一个
+// Nacos 集群。
+func TestNacosRegistryReportsTheRegistryAddressOnTheStatusError(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte("user not found"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	reg, err := newNacosRegistry(NacosConfig{Servers: []string{srv.URL}})
+	if err != nil {
+		t.Fatalf("newNacosRegistry: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = reg.Register(ctx, "demo.Greeter", Instance{Addr: "10.0.0.9:9090"})
+	if err == nil {
+		t.Fatalf("the registration should fail when Nacos refuses it")
+	}
+	var e *errs.Err
+	if !errors.As(err, &e) {
+		t.Fatalf("the error should be classified as an *errs.Err: %v", err)
+	}
+	// 错误里要能看到注册中心的地址。
+	host := strings.TrimPrefix(srv.URL, "http://")
+	if !strings.Contains(err.Error(), host) {
+		t.Errorf("the error %q should mention the registry address %q", err.Error(), host)
+	}
+	if !strings.Contains(err.Error(), "/nacos/v1/ns/instance") {
+		t.Errorf("the error %q should mention the request path", err.Error())
+	}
+}
+
+// TestNacosRegistryLogsInAgainAfterTheTokenExpires 验证令牌过期后会重新登录，
+// 而不是一直用旧令牌。登录接口返回一个很短的 tokenTtl：令牌在有效期内被复用，
+// 过期之后才重新登录。
+func TestNacosRegistryLogsInAgainAfterTheTokenExpires(t *testing.T) {
+	var mu sync.Mutex
+	logins := 0
+	var tokens []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/nacos/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		logins++
+		token := fmt.Sprintf("tk-%d", logins)
+		mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"accessToken": token, "tokenTtl": 2})
+	})
+	mux.HandleFunc("/nacos/v1/ns/instance", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tokens = append(tokens, r.URL.Query().Get("accessToken"))
+		mu.Unlock()
+		w.Write([]byte("ok"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	reg, err := newNacosRegistry(NacosConfig{
+		Servers:  []string{srv.URL},
+		Username: "nacos",
+		Password: "nacos",
+	})
+	if err != nil {
+		t.Fatalf("newNacosRegistry: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	inst := Instance{Addr: "10.0.0.9:9090"}
+	// 第一次登记：登录一次，拿到令牌。
+	if err := reg.Register(ctx, "demo.Greeter", inst); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	// 令牌还在有效期内：第二次登记复用同一个令牌，不会再登录。
+	if err := reg.Register(ctx, "demo.Greeter", inst); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	mu.Lock()
+	gotLogins := logins
+	mu.Unlock()
+	if gotLogins != 1 {
+		t.Errorf("the logins = %d, want 1 while the token is still valid", gotLogins)
+	}
+
+	// 令牌过期之后再登记：必须重新登录，并带上新令牌。
+	time.Sleep(1500 * time.Millisecond)
+	if err := reg.Register(ctx, "demo.Greeter", inst); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	mu.Lock()
+	gotLogins = logins
+	gotTokens := append([]string{}, tokens...)
+	mu.Unlock()
+	if gotLogins != 2 {
+		t.Errorf("the logins = %d, want 2 after the token expires", gotLogins)
+	}
+	if len(gotTokens) != 3 {
+		t.Fatalf("the tokens = %v, want 3 registrations", gotTokens)
+	}
+	if gotTokens[0] != "tk-1" || gotTokens[1] != "tk-1" {
+		t.Errorf("the tokens = %v, want the first two registrations to share the token", gotTokens)
+	}
+	if gotTokens[2] != "tk-2" {
+		t.Errorf("the tokens = %v, want the last registration to use the new token", gotTokens)
+	}
+	reg.Deregister(ctx, "demo.Greeter", inst)
 }
