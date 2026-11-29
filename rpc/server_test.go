@@ -1,12 +1,15 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"reflect"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -526,6 +529,7 @@ func TestTheServerReadsTheRegistryFromTheConfiguration(t *testing.T) {
 
 // TestTheServerAppliesTheRegistryFromTheConfiguration 验证配置里的注册中心真正生效：
 // 服务端实例被补全出注册中心、登记 IP 与严格模式。
+// 测试走生产入口 newServer，配置是被服务端自己读进去的。
 func TestTheServerAppliesTheRegistryFromTheConfiguration(t *testing.T) {
 	// 配置是全局的，先存一份，测试结束后还原，别影响其它测试。
 	saved := def.GetCfg()
@@ -551,8 +555,8 @@ func TestTheServerAppliesTheRegistryFromTheConfiguration(t *testing.T) {
 		t.Fatalf("set the configuration: %v", err)
 	}
 
-	srv := &Server{Name: "grpc"}
-	srv.applyConfig()
+	// 生产入口：newServer 会按名字匹配配置项并读进去。
+	srv := newServer("grpc")
 	if srv.Registry == nil {
 		t.Fatalf("the registry is not applied")
 	}
@@ -566,6 +570,7 @@ func TestTheServerAppliesTheRegistryFromTheConfiguration(t *testing.T) {
 
 // TestTheServerKeepsTheRegistrySetByTheCode 验证代码里显式设置过的登记字段不被配置覆盖。
 // 登记相关的字段是「代码覆盖配置」，与端口等字段「配置覆盖代码」相反。
+// 三个字段都要验：注册中心实例、严格模式、登记 IP，冲突的方向都是「代码赢」。
 func TestTheServerKeepsTheRegistrySetByTheCode(t *testing.T) {
 	// 配置是全局的，先存一份，测试结束后还原，别影响其它测试。
 	saved := def.GetCfg()
@@ -579,7 +584,7 @@ func TestTheServerKeepsTheRegistrySetByTheCode(t *testing.T) {
 						"type": "nacos",
 						"servers": ["127.0.0.1:8848"],
 						"ip": "10.9.8.7",
-						"strict": true
+						"strict": false
 					}
 				}
 			]
@@ -588,17 +593,242 @@ func TestTheServerKeepsTheRegistrySetByTheCode(t *testing.T) {
 		t.Fatalf("set the configuration: %v", err)
 	}
 
-	srv := &Server{Name: "grpc", RegistryIP: "192.168.1.2"}
-	srv.applyConfig()
-	// 代码里显式设置的登记 IP 不被配置覆盖。
+	// 生产入口：配置在这一步被读进去。
+	srv := newServer("grpc")
+	// 代码里显式设置登记字段：配置里的 strict 是 false、ip 是 10.9.8.7，
+	// 注册中心也换成代码里的实例，三者都与配置冲突。
+	reg := &fakeRegistry{ch: make(chan []Instance, 1)}
+	srv.Registry = reg
+	srv.RegistryStrict = true
+	srv.RegistryIP = "192.168.1.2"
+
+	// Start() 会再读一次配置，被代码设置过的字段不能被配置覆盖。
+	go srv.Start()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Stop(ctx)
+	})
+	waitFor(t, func() bool { return srv.Addr() != "" })
+
+	// 代码里设置的注册中心实例不被配置覆盖。
+	if srv.Registry != Registry(reg) {
+		t.Errorf("the registry is overwritten by the configuration: %v", srv.Registry)
+	}
+	// 代码里设置的严格模式不被配置覆盖：配置是 false，代码是 true，结果是 true。
+	if !srv.RegistryStrict {
+		t.Errorf("the registry strict flag is overwritten by the configuration")
+	}
+	// 代码里设置的登记 IP 不被配置覆盖。
 	if srv.RegistryIP != "192.168.1.2" {
 		t.Errorf("the registry ip = %q, want 192.168.1.2", srv.RegistryIP)
 	}
-	// 代码里没有设置的字段仍然由配置补全。
-	if srv.Registry == nil {
-		t.Errorf("the registry is not applied")
+}
+
+// TestTheNewRegistryFromConfigMapsTheFields 验证配置到注册中心的字段映射，
+// 尤其是心跳间隔从毫秒到 time.Duration 的换算。
+// 换算写错了（比如写成秒）这条测试会红。
+func TestTheNewRegistryFromConfigMapsTheFields(t *testing.T) {
+	c, err := cfg.ParseJsonString(`{
+		"app": {
+			"grpc_servers": [
+				{
+					"name": "grpc",
+					"registry": {
+						"type": "nacos",
+						"servers": ["127.0.0.1:8848", "127.0.0.1:8849"],
+						"namespace": "my_namespace",
+						"group": "MY_GROUP",
+						"username": "nacos",
+						"password": "secret",
+						"heartbeat_interval": 3000
+					}
+				}
+			]
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("parse the configuration: %v", err)
 	}
-	if !srv.RegistryStrict {
-		t.Errorf("the registry strict flag is not applied")
+	cfgs, err := cfg.GetObj[[]serverCfg](c, "app.grpc_servers")
+	if err != nil {
+		t.Fatalf("GetObj: %v", err)
 	}
+	if len(cfgs) != 1 || cfgs[0].Registry == nil {
+		t.Fatalf("the registry configuration is missing")
+	}
+	reg, err := newRegistryFromConfig(*cfgs[0].Registry)
+	if err != nil {
+		t.Fatalf("newRegistryFromConfig: %v", err)
+	}
+	nacos, ok := reg.(*nacosRegistry)
+	if !ok {
+		t.Fatalf("the registry = %T, want *nacosRegistry", reg)
+	}
+	if len(nacos.cfg.Servers) != 2 || nacos.cfg.Servers[0] != "127.0.0.1:8848" || nacos.cfg.Servers[1] != "127.0.0.1:8849" {
+		t.Errorf("the servers = %v", nacos.cfg.Servers)
+	}
+	if nacos.cfg.Namespace != "my_namespace" {
+		t.Errorf("the namespace = %q, want my_namespace", nacos.cfg.Namespace)
+	}
+	if nacos.cfg.Group != "MY_GROUP" {
+		t.Errorf("the group = %q, want MY_GROUP", nacos.cfg.Group)
+	}
+	if nacos.cfg.Username != "nacos" || nacos.cfg.Password != "secret" {
+		t.Errorf("the credentials = %q/%q", nacos.cfg.Username, nacos.cfg.Password)
+	}
+	// 心跳间隔的配置单位是毫秒，3000 毫秒就是 3 秒。
+	if nacos.cfg.HeartbeatInterval != 3*time.Second {
+		t.Errorf("the heartbeat interval = %v, want 3s", nacos.cfg.HeartbeatInterval)
+	}
+}
+
+// TestTheServerDoesNotRegisterWithoutTheRegistryConfiguration 验证配置里没有 registry
+// 子节时服务端不向任何注册中心登记自己，并且照常提供服务。
+// 这是设计规格第 5.3 节的契约。
+func TestTheServerDoesNotRegisterWithoutTheRegistryConfiguration(t *testing.T) {
+	// 配置是全局的，先存一份，测试结束后还原，别影响其它测试。
+	saved := def.GetCfg()
+	t.Cleanup(func() { def.SetDefault(saved) })
+	if _, err := def.SetDefaultFromStr(`{
+		"app": {
+			"grpc_servers": [
+				{
+					"name": "grpc"
+				}
+			]
+		}
+	}`); err != nil {
+		t.Fatalf("set the configuration: %v", err)
+	}
+
+	// 生产入口：配置在这一步被读进去。
+	srv := newServer("grpc")
+	if srv.Registry != nil {
+		t.Fatalf("the registry = %v, want nil", srv.Registry)
+	}
+	srv.addService(helloService())
+	go srv.Start()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Stop(ctx)
+	})
+	// 没有注册中心不影响服务能力：真的调一次 Hello，确认服务照常提供。
+	callHello(t, waitForServerAddr(t, srv), "wxy")
+}
+
+// TestTheServerWarnsOnlyOnceAboutTheInvalidRegistry 验证注册中心配置不合法时只告警一次。
+// newServer 与 Start 各读一次配置，同一份非法配置不该输出两条一模一样的告警。
+func TestTheServerWarnsOnlyOnceAboutTheInvalidRegistry(t *testing.T) {
+	// 配置是全局的，先存一份，测试结束后还原，别影响其它测试。
+	saved := def.GetCfg()
+	t.Cleanup(func() { def.SetDefault(saved) })
+	if _, err := def.SetDefaultFromStr(`{
+		"app": {
+			"grpc_servers": [
+				{
+					"name": "grpc",
+					"registry": {
+						"type": "unknown",
+						"servers": ["127.0.0.1:8848"]
+					}
+				}
+			]
+		}
+	}`); err != nil {
+		t.Fatalf("set the configuration: %v", err)
+	}
+
+	logs := captureLogs(t)
+	srv := newServer("grpc")
+	if srv.Registry != nil {
+		t.Fatalf("the registry = %v, want nil", srv.Registry)
+	}
+	// Start() 会再读一次配置，同一份非法配置不该再告警一次。
+	go srv.Start()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Stop(ctx)
+	})
+	waitFor(t, func() bool { return srv.Addr() != "" })
+	if got := strings.Count(logs(), "level=WARN"); got != 1 {
+		t.Errorf("the warnings = %d, want 1\n%s", got, logs())
+	}
+}
+
+// TestTheServerWarnsWhenTheRegistryConfigurationArrivesLate 验证配置在服务端创建之后
+// 才加载到位时，Start() 读到非法的注册中心配置仍会告警。
+// 创建服务端时配置还没到位，那一次根本没有告警，去重逻辑不能把它吃掉。
+func TestTheServerWarnsWhenTheRegistryConfigurationArrivesLate(t *testing.T) {
+	// 配置是全局的，先存一份，测试结束后还原，别影响其它测试。
+	saved := def.GetCfg()
+	t.Cleanup(func() { def.SetDefault(saved) })
+	// 创建服务端时配置还没加载到位：清空配置，服务端读不到任何配置项。
+	def.Clear()
+	srv := newServer("grpc")
+	if srv.Registry != nil {
+		t.Fatalf("the registry = %v, want nil", srv.Registry)
+	}
+	// 配置这时才加载到位，而且是非法的注册中心配置。
+	if _, err := def.SetDefaultFromStr(`{
+		"app": {
+			"grpc_servers": [
+				{
+					"name": "grpc",
+					"registry": {
+						"type": "unknown",
+						"servers": ["127.0.0.1:8848"]
+					}
+				}
+			]
+		}
+	}`); err != nil {
+		t.Fatalf("set the configuration: %v", err)
+	}
+
+	logs := captureLogs(t)
+	// Start() 里再读一次配置，这时才读到非法的注册中心配置，必须告警。
+	go srv.Start()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Stop(ctx)
+	})
+	waitFor(t, func() bool { return srv.Addr() != "" })
+	if got := strings.Count(logs(), "level=WARN"); got != 1 {
+		t.Errorf("the warnings = %d, want 1\n%s", got, logs())
+	}
+}
+
+// syncBuffer 是一个并发安全的缓冲区，用来捕获测试期间的日志。
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// Write 把数据写进缓冲区。
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String 返回缓冲区里的内容。
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureLogs 捕获测试期间的日志，返回读取捕获内容的函数。
+// 捕获期间日志不再打到标准输出，测试输出保持干净。
+func captureLogs(t *testing.T) func() string {
+	t.Helper()
+	buf := &syncBuffer{}
+	prev := log.Logger()
+	log.SetLogger(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { log.SetLogger(prev) })
+	return buf.String
 }

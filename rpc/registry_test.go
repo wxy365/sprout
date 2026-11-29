@@ -266,6 +266,83 @@ func TestTheRegistryAddressRejectsTheUnusableOutboundAddress(t *testing.T) {
 	}
 }
 
+// TestTheRegistryAddressRejectsTheUnusableProbedAddress 验证探测出来的链路本地地址
+// 与组播地址被拒绝。链路本地地址不跨链路路由，组播地址不是单播目标，
+// 两者登记出去客户端都连不上，表现出来就是「登记成功却静默不可用」。
+func TestTheRegistryAddressRejectsTheUnusableProbedAddress(t *testing.T) {
+	cases := []struct {
+		name     string
+		outbound string
+	}{
+		{"the link local address", "169.254.10.20"},
+		{"the ipv6 link local address", "fe80::1"},
+		{"the multicast address", "224.0.0.251"},
+		{"the ipv6 multicast address", "ff02::fb"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			lis := wildLisOf(t)
+			defer lis.Close()
+			srv := &Server{Name: "test"}
+			srv.outboundIP = func() (string, error) {
+				return c.outbound, nil
+			}
+			got, err := srv.registryAddress(lis)
+			if err == nil {
+				t.Fatalf("the address = %q, want an error", got)
+			}
+			if got != "" {
+				t.Errorf("the address = %q, want an empty address", got)
+			}
+			var e *errs.Err
+			if !errors.As(err, &e) {
+				t.Fatalf("the error should be classified as an *errs.Err: %v", err)
+			}
+		})
+	}
+}
+
+// TestTheRegistryAddressAcceptsTheLoopbackOutboundAddress 验证探测出来的回环地址
+// 可以作为登记地址。客户端与服务端同机时回环地址就是正确的地址，
+// 某些隔离的容器里到外网的路由也走回环，拒掉它只会让登记直接失败。
+func TestTheRegistryAddressAcceptsTheLoopbackOutboundAddress(t *testing.T) {
+	lis := wildLisOf(t)
+	defer lis.Close()
+	srv := &Server{Name: "test"}
+	srv.outboundIP = func() (string, error) {
+		return "127.0.0.1", nil
+	}
+	got, err := srv.registryAddress(lis)
+	if err != nil {
+		t.Fatalf("registryAddress: %v", err)
+	}
+	if got != "127.0.0.1" {
+		t.Errorf("the address = %q, want 127.0.0.1", got)
+	}
+}
+
+// TestTheRegistryAddressUsesTheLinkLocalListeningAddress 验证绑在链路本地地址上的
+// 监听器被直接采用。规格第 5.2 节规定监听地址只要不是通配地址就直接用，
+// 更严的判定只作用于探测出来的地址，不该牵连监听地址分支。
+func TestTheRegistryAddressUsesTheLinkLocalListeningAddress(t *testing.T) {
+	lis := lisOf(t)
+	defer lis.Close()
+	named := &namedListener{Listener: lis, addr: namedAddr{Addr: lis.Addr(), host: "169.254.10.20"}}
+	srv := &Server{Name: "test"}
+	// 监听地址已经可用，不该再探测出站地址。
+	srv.outboundIP = func() (string, error) {
+		t.Error("the outbound address must not be probed when the listening address is usable")
+		return "", errors.New("the probe must not happen")
+	}
+	got, err := srv.registryAddress(named)
+	if err != nil {
+		t.Fatalf("registryAddress: %v", err)
+	}
+	if got != "169.254.10.20" {
+		t.Errorf("the address = %q, want 169.254.10.20", got)
+	}
+}
+
 // TestTheUsableRegistryHost 验证只有合法的 IP 才能作为登记地址。
 // 通配地址、空地址与主机名都不可用。
 func TestTheUsableRegistryHost(t *testing.T) {
@@ -285,6 +362,36 @@ func TestTheUsableRegistryHost(t *testing.T) {
 	for _, c := range cases {
 		if got := usableRegistryHost(c.host); got != c.want {
 			t.Errorf("usableRegistryHost(%q) = %v, want %v", c.host, got, c.want)
+		}
+	}
+}
+
+// TestTheUsableProbedRegistryHost 验证探测结果的判定比监听地址的判定更严：
+// 链路本地地址与组播地址不可用，回环地址仍然可用。
+func TestTheUsableProbedRegistryHost(t *testing.T) {
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"192.168.3.10", true},
+		// 回环地址是允许的：客户端与服务端同机时它就是正确的地址。
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"0.0.0.0", false},
+		{"::", false},
+		{"", false},
+		{"localhost", false},
+		{"example.com", false},
+		// 链路本地地址不跨链路路由，登记出去客户端连不上。
+		{"169.254.10.20", false},
+		{"fe80::1", false},
+		// 组播地址不是单播目标，登记出去客户端连不上。
+		{"224.0.0.251", false},
+		{"ff02::fb", false},
+	}
+	for _, c := range cases {
+		if got := usableProbedRegistryHost(c.host); got != c.want {
+			t.Errorf("usableProbedRegistryHost(%q) = %v, want %v", c.host, got, c.want)
 		}
 	}
 }

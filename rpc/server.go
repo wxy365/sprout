@@ -60,6 +60,11 @@ type Server struct {
 	// 留成字段是为了让测试能注入一次失败的探测。
 	// 它在服务端启动之前设定，之后只读；读取时持 s.mu，与本文件其余共享字段一致。
 	outboundIP func() (string, error)
+	// registryWarned 表示注册中心配置不合法的情况已经告警过。
+	// newServer 与 Start 各读一次配置，同一份非法配置会被读到两次，
+	// 只告警一次能免掉重复的噪音。它在服务端启动之前设定，之后只读；
+	// 读取时持 s.mu，与本文件其余共享字段一致。
+	registryWarned bool
 }
 
 // serverCfg 是 app.grpc_servers 配置项。
@@ -156,7 +161,7 @@ func (s *Server) applyConfig() {
 			reg, err := newRegistryFromConfig(*scfg.Registry)
 			if err != nil {
 				// 注册中心配置有问题不该让整个应用起不来：只告警，服务照常启动。
-				log.WarnErrF("Cannot create the registry of the gRPC server [{0}]", err, s.Name)
+				s.warnRegistryConfig(err)
 			} else {
 				s.Registry = reg
 			}
@@ -168,6 +173,24 @@ func (s *Server) applyConfig() {
 			s.RegistryStrict = *scfg.Registry.Strict
 		}
 	}
+}
+
+// warnRegistryConfig 报告注册中心配置不合法的情况。
+//
+// newServer 与 Start 各读一次配置，同一份非法配置会被读到两次，
+// 因此只告警一次：第一次告警，之后降级为调试日志，免得输出两条一模一样的告警。
+// 只有真正告警过才记下这个状态：第一次读配置时配置还没加载到位的话，
+// 那一次根本没有告警（注册中心仍然是 nil），Start() 时读到非法配置仍要正常告警。
+func (s *Server) warnRegistryConfig(err error) {
+	s.mu.Lock()
+	warned := s.registryWarned
+	s.registryWarned = true
+	s.mu.Unlock()
+	if warned {
+		log.DebugErrF("Cannot create the registry of the gRPC server [{0}]", err, s.Name)
+		return
+	}
+	log.WarnErrF("Cannot create the registry of the gRPC server [{0}]", err, s.Name)
 }
 
 // newRegistryFromConfig 按配置创建注册中心。
@@ -322,7 +345,7 @@ func (s *Server) registryAddress(lis net.Listener) (string, error) {
 	// 0.0.0.0 之类的通配地址、空地址或者根本解析不出来的字符串，
 	// 那样登记出去客户端根本连不上，而注册中心里还看不出明显的错误值。
 	// 这种情况当作拿不到可登记的地址，返回带上下文的错误。
-	if !usableRegistryHost(outbound) {
+	if !usableProbedRegistryHost(outbound) {
 		cause := errs.New("The detected outbound address [{0}] is not a usable address", outbound)
 		return "", errs.Wrap(cause, "Cannot detect the outbound address of this host to register the gRPC server [{0}] on the address [{1}]", s.Name, lis.Addr())
 	}
@@ -348,6 +371,27 @@ func (s *Server) probeOutboundIP() (string, error) {
 func usableRegistryHost(host string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && !ip.IsUnspecified()
+}
+
+// usableProbedRegistryHost 判断探测出来的出站地址能不能作为登记地址。
+//
+// 它比 usableRegistryHost 更严：空地址、通配地址与解析不出来的字符串之外，
+// 链路本地地址（169.254.0.0/16、fe80::/10）与组播地址同样不可用。
+// 链路本地地址不跨链路路由，组播地址不是单播目标，两者登记出去客户端都连不上，
+// 表现出来就是「登记成功却静默不可用」。
+//
+// 回环地址是允许的：客户端与服务端同机时回环地址就是正确的地址，
+// 某些隔离的容器里到外网的路由也走回环，拒掉它反而让登记直接失败。
+//
+// 监听地址分支不用这个更严的判定：设计规格第 5.2 节规定「监听地址的 IP 不是
+// 通配地址就直接用它」，绑在链路本地地址上的监听器必须被直接采用，
+// 改了共享的判定就会连带违反这条约定。
+func usableProbedRegistryHost(host string) bool {
+	ip := net.ParseIP(host)
+	if ip == nil || ip.IsUnspecified() {
+		return false
+	}
+	return !ip.IsLinkLocalUnicast() && !ip.IsMulticast()
 }
 
 // localOutboundIP 探测本机的出站地址。UDP 连接不会真正发送数据，

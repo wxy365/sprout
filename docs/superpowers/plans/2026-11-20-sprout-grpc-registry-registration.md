@@ -326,6 +326,14 @@ func TestNacosRegistryKeepsTheInstanceAlive(t *testing.T) {
 		w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/nacos/v1/ns/instance/beat", func(w http.ResponseWriter, r *http.Request) {
+		// Nacos 的心跳接口只接受 PUT，用别的方法会返回 501。
+		// 这里按方法分发，免得用错方法的缺陷被这个桩悄悄掩盖掉。
+		if r.Method != http.MethodPut {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotImplemented)
+			w.Write([]byte(`{"status":501,"error":"Not Implemented","message":"no such api:` + r.Method + `:/nacos/v1/ns/instance/beat"}`))
+			return
+		}
 		beats <- r.URL.Query().Get("serviceName")
 		w.Write([]byte("ok"))
 	})
